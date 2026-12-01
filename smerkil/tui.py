@@ -19,7 +19,8 @@ from .agent import Agent, AgentRunError
 from .budget import Budget
 from .config import AgentConfig
 from .providers import detect_provider, load_credentials, mask_key
-from .ui import Console, ProgressLine, StreamView, summarize_args, summarize_result
+from .ui import (Console, ProgressLine, StreamView, brief_path, summarize_args,
+                 summarize_result)
 
 @contextlib.contextmanager
 def muted_echo():
@@ -157,7 +158,7 @@ class ChatSession:
         t = self.console.theme
         c = self.console
         if kind == "turn_start":
-            self._start_spinner("thinking")
+            self._start_spinner("")
         elif kind == "tool_start":
             self._stop_spinner()
             if self._stream is not None:
@@ -165,7 +166,7 @@ class ChatSession:
             note = summarize_args(payload.get("args", ""))
             c.tool_start(payload.get("name", "?"), note)
             self.turns_with_tools += 1
-            self._start_spinner(f"running {payload.get('name', 'tool')}")
+            self._start_spinner(f"{payload.get('name', 'tool')}")
         elif kind == "tool_end":
             self._stop_spinner()
             ok = bool(payload.get("ok", True))
@@ -175,7 +176,7 @@ class ChatSession:
             if self.verbose:
                 for line in str(payload.get("result", "")).splitlines()[:12]:
                     c.line("      " + t.faint(line[:c.theme.width - 8]))
-            self._start_spinner("thinking")
+            self._start_spinner("")
         elif kind == "usage":
             self.last_usage = payload
         elif kind == "final":
@@ -191,7 +192,7 @@ class ChatSession:
         self._stream = None
         started = time.time()
         self.console.line()
-        self._start_spinner("thinking")
+        self._start_spinner("")
         try:
             with muted_echo():
                 result = agent.run(message, max_turns=self.max_turns,
@@ -285,7 +286,7 @@ class ChatSession:
             key = lookup_api_key(self.cfg.api_key_env, self.agent_dir)
             pairs = [
                 ("agent", f"{t.text(self.cfg.name)}  "
-                          f"{t.faint(str(self.agent_dir))}"),
+                          f"{t.muted(brief_path(str(self.agent_dir)))}"),
                 ("provider", t.text(provider["label"] if provider else "custom")),
                 ("endpoint", t.accent(self.cfg.base_url)),
                 ("model", t.accent2(self.cfg.model)),
@@ -293,7 +294,7 @@ class ChatSession:
                              if key else
                              f"{t.err(self.cfg.api_key_env + ' missing')}")),
                 ("tools", t.text(str(len((self.agent or self.build_agent()).tools)))),
-                ("workspace", t.text(str(self.workspace))),
+                ("workspace", t.text(brief_path(str(self.workspace)))),
                 ("history", t.text(f"{len(self.history)} message(s)")),
             ]
             if self.cfg.fallback_models:

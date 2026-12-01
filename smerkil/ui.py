@@ -8,6 +8,7 @@ Everything a command prints should go through Console so that one switch
 from __future__ import annotations
 
 import os
+import random
 import shutil
 import sys
 import threading
@@ -77,34 +78,92 @@ class Theme:
         self.enabled = bool(enabled)
         self.unicode = supports_unicode() if unicode_ok is None else bool(unicode_ok)
         self.width = terminal_width()
+        ct = (os.environ.get("COLORTERM") or "").lower()
+        self.truecolor = ct in ("truecolor", "24bit") or os.environ.get("WT_SESSION") is not None
 
-    # raw colour helpers (256-colour palette stays readable in most terminals)
+    # ---- palette: the site's dark-navy + green scheme ----
+    # site tokens: bg #0A101F, primary #22C55E, border #35476B, muted #A8B6CC
+    PALETTE = {
+        "accent": "#22C55E",   # the brand green
+        "mint": "#4ADE80",
+        "leaf": "#86EFAC",
+        "sky": "#7DD3FC",
+        "text": "#F8FAFC",
+        "muted": "#A8B6CC",
+        "faint": "#53658A",
+        "warn": "#FBBF24",
+        "err": "#EF4444",
+    }
+
     def _wrap(self, code: str, text: str) -> str:
         return f"\033[{code}m{text}\033[0m" if self.enabled else text
 
+    @staticmethod
+    def _nearest256(r: int, g: int, b: int) -> int:
+        """Map an RGB triple onto the xterm-256 cube/greyscale ramp."""
+        levels = (0, 95, 135, 175, 215, 255)
+        cube = [min(range(6), key=lambda i: abs(levels[i] - v)) for v in (r, g, b)]
+        idx = 16 + 36 * cube[0] + 6 * cube[1] + cube[2]
+        cube_dist = sum((levels[cube[i]] - v) ** 2 for i, v in enumerate((r, g, b)))
+        grey_i = min(range(24), key=lambda i: abs(8 + i * 10 - (r + g + b) // 3))
+        grey = 8 + grey_i * 10
+        grey_dist = (grey - r) ** 2 + (grey - g) ** 2 + (grey - b) ** 2
+        return 232 + grey_i if grey_dist < cube_dist else idx
+
+    def _code(self, hexcolor: str) -> str:
+        cached = getattr(self, "_code_cache", {})
+        if hexcolor in cached:
+            return cached[hexcolor]
+        r, g, b = (int(hexcolor[i:i + 2], 16) for i in (1, 3, 5))
+        code = (f"38;2;{r};{g};{b}" if self.truecolor
+                else f"38;5;{self._nearest256(r, g, b)}")
+        cached[hexcolor] = code
+        self._code_cache = cached
+        return code
+
+    def rgb(self, hexcolor: str, t: str) -> str:
+        return self._wrap(self._code(hexcolor), t)
+
     def accent(self, t: str) -> str:
-        return self._wrap("38;5;79", t)          # mint / teal
+        return self.rgb(self.PALETTE["accent"], t)     # #22C55E
 
     def accent2(self, t: str) -> str:
-        return self._wrap("38;5;141", t)         # violet
+        return self.rgb(self.PALETTE["leaf"], t)       # #86EFAC
 
     def text(self, t: str) -> str:
-        return self._wrap("38;5;252", t)
+        return self.rgb(self.PALETTE["text"], t)
 
     def muted(self, t: str) -> str:
-        return self._wrap("38;5;245", t)
+        return self.rgb(self.PALETTE["muted"], t)
 
     def faint(self, t: str) -> str:
-        return self._wrap("38;5;240", t)
+        return self.rgb(self.PALETTE["faint"], t)
 
     def ok(self, t: str) -> str:
-        return self._wrap("38;5;78", t)
+        return self.rgb(self.PALETTE["mint"], t)
 
     def warn(self, t: str) -> str:
-        return self._wrap("38;5;221", t)
+        return self.rgb(self.PALETTE["warn"], t)
 
     def err(self, t: str) -> str:
-        return self._wrap("38;5;203", t)
+        return self.rgb(self.PALETTE["err"], t)
+
+    def gradient(self, text: str, start: str = "#4ADE80", end: str = "#16A34A") -> str:
+        """Per-character colour ramp, the way the site's headings fade."""
+        if not self.enabled or not text:
+            return text
+        a = [int(start[i:i + 2], 16) for i in (1, 3, 5)]
+        b = [int(end[i:i + 2], 16) for i in (1, 3, 5)]
+        n = max(1, len(text) - 1)
+        out = []
+        for i, ch in enumerate(text):
+            if ch == " ":
+                out.append(ch)
+                continue
+            t = i / n
+            col = "#%02X%02X%02X" % tuple(round(a[k] + (b[k] - a[k]) * t) for k in range(3))
+            out.append(self.rgb(col, ch))
+        return "".join(out)
 
     def bold(self, t: str) -> str:
         return self._wrap("1", t)
@@ -120,10 +179,12 @@ class Theme:
         uni = {"tl": "╭", "tr": "╮", "bl": "╰", "br": "╯", "h": "─", "v": "│",
                "tee": "├", "dot": "·", "bullet": "•", "arrow": "›", "diamond": "◆",
                "spark": "✦", "check": "✓", "cross": "✗", "gear": "⚙",
+               "star": "✻", "branch": "⎿", "pill": "⏺", "ring": "◯",
                "bar_on": "█", "bar_off": "░"}
         asc = {"tl": "+", "tr": "+", "bl": "+", "br": "+", "h": "-", "v": "|",
                "tee": "+", "dot": ".", "bullet": "*", "arrow": ">", "diamond": "*",
                "spark": "*", "check": "+", "cross": "x", "gear": "*",
+               "star": "*", "branch": "\\", "pill": "o", "ring": "o",
                "bar_on": "#", "bar_off": "."}
         return (uni if self.unicode else asc).get(name, "?")
 
@@ -169,6 +230,21 @@ def brief_error(text: object, limit: int = 100) -> str:
     if len(out) > limit:
         out = out[: limit - 1].rstrip(" ,:;") + "…"
     return out
+
+
+def brief_path(path: object, keep: int = 3) -> str:
+    """`/home/u/.hermes/…/agents/default` — a long path that still fits a row."""
+    import os as _os
+    raw = str(path)
+    home = _os.path.expanduser("~")
+    if home and raw.startswith(home):
+        raw = "~" + raw[len(home):]
+    parts = [p for p in raw.split("/") if p]
+    if len(parts) <= keep + 2:
+        return raw
+    tail = "/".join(parts[-(keep - 1):])
+    head = parts[0]
+    return f"{head}/…/{tail}"
 
 
 class Console:
@@ -285,7 +361,7 @@ class Console:
                     "  / __| |  \\/  | __| _ \\| |/ /|_ _| |    ",
                     "  \\__ \\ | |\\/| | _||   /| ' <  | || |__  ",
                     "  |___/ |_|  |_|___|_|_\\|_|\\_\\|___|____|"]
-        rows.extend(t.accent(l) for l in logo)
+        rows.extend(t.gradient(l, "#4ADE80", "#16A34A") for l in logo)
         meta = [f"{t.muted('version')}  {t.text(version)}"]
         if agent:
             meta.append(f"{t.muted('agent')}    {t.text(agent)}")
@@ -335,22 +411,29 @@ class Console:
 
     def agent_header(self, name: str = "smerkil") -> None:
         t = self.theme
-        self.write("\n" + t.accent2(t.glyph("diamond")) + " " +
-                   t.accent2(t.bold(name)) + t.faint("  "))
+        self.write("\n" + t.accent(t.glyph("pill")) + " " +
+                   t.text(t.bold(name)) + t.faint("  "))
 
     def tool_start(self, name: str, args: str = "", note: str = "") -> None:
+        """`⏺ tool(args)` — the call line, bullet green like a live status."""
         t = self.theme
-        self.line("  " + t.faint(t.glyph("tee") + t.glyph("h") + " ") +
-                  t.accent(t.glyph("gear") + " " + name) +
-                  (t.faint("  " + note) if note else "") +
-                  (t.faint("  " + args) if args else ""))
+        body = t.bold(name)
+        if args:
+            body += t.faint("(" + args + ")")
+        if note:
+            body += t.faint("  " + note)
+        self.line(self.clip(t.accent(t.glyph("pill")) + " " + body, t.width - 1))
 
     def tool_end(self, name: str, ok: bool, summary: str = "", ms: float = 0.0) -> None:
+        """`  ⎿  summary` — the branch under the call, dimmed."""
         t = self.theme
-        mark = t.ok(t.glyph("check")) if ok else t.err(t.glyph("cross"))
-        timing = t.faint(f" {ms:.0f}ms") if ms else ""
-        self.line("  " + t.faint(t.glyph("v") + "  ") + mark + " " +
-                  t.muted(summary or name) + timing)
+        mark = t.ok(t.glyph("check") + " ") if ok else t.err(t.glyph("cross") + " ")
+        timing = t.faint(f"  {ms:.0f}ms") if ms else ""
+        prefix = "  " + t.glyph("branch") + "  " + t.glyph("check") + " "
+        room = t.width - 1 - self.visible_len(prefix) - self.visible_len(timing)
+        text = self.clip(summary or name, max(16, room))
+        self.line("  " + t.faint(t.glyph("branch") + "  ") + mark +
+                  t.muted(text) + timing)
 
     def error(self, text: str) -> None:
         """One readable line: provider JSON unwrapped to its `message`, then
@@ -381,40 +464,86 @@ class Console:
 
 # ---------------- progress line ----------------
 class ProgressLine:
-    """Single-line spinner with elapsed time. Use as a context manager."""
+    """Claude-Code-style status line: a rotating star, rotating verbs and a
+    shimmer sweeping across the label while the model works."""
 
-    FRAMES = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
+    FRAMES = "\u273b\u2736\u2733\u2722\u00b7"
     ASCII_FRAMES = "|/-\\"
+    VERBS = (
+        "Thinking", "Pondering", "Cogitating", "Noodling", "Percolating",
+        "Ruminating", "Synthesizing", "Weaving", "Wrangling", "Whirring",
+        "Crunching", "Mulling", "Conjuring", "Finagling", "Puttering",
+        "Deliberating", "Distilling", "Forging", "Germinating", "Spinning",
+    )
+    SHADES = ("#22C55E", "#4ADE80", "#BBF7D0")   # dim -> mid -> highlight
 
-    def __init__(self, console: Console, message: str = "thinking"):
+    def __init__(self, console: Console, message: str = ""):
         self.console = console
-        self.message = message
+        self.verb = message or ""
+        self._fixed = bool(message)          # explicit label wins over the rotation
         self._stop = threading.Event()
         self._thread: Optional[threading.Thread] = None
         self._start = time.time()
         self.elapsed = 0.0
+        self._verb = random.choice(self.VERBS)
+        self._verb_at = 0.0
+
+    @property
+    def message(self) -> str:
+        return self.verb
+
+    @message.setter
+    def message(self, value: str) -> None:
+        self.verb = value
+        self._fixed = True
 
     def start(self) -> "ProgressLine":
         if not self.console.theme.enabled or not sys.stdout.isatty():
             # non-TTY (pipes, CI): a static line, no animation
-            self.console.line(self.console.theme.muted(f"  {self.message}…"))
+            self.console.line(self.console.theme.muted(f"  {self.verb or self._verb}…"))
             return self
         self._start = time.time()
+        self._verb_at = self._start
         self._thread = threading.Thread(target=self._spin, daemon=True)
         self._thread.start()
         return self
 
+    def _shimmer(self, text: str, phase: float) -> str:
+        t = self.console.theme
+        if not t.enabled:
+            return text
+        n = max(1, len(text))
+        band = 4.0
+        centre = (phase % (n + 2 * band)) - band
+        out = []
+        for i, ch in enumerate(text):
+            if ch == " ":
+                out.append(ch)
+                continue
+            d = abs(i - centre)
+            shade = self.SHADES[2] if d <= 1.5 else self.SHADES[1] if d <= 3.5 else self.SHADES[0]
+            out.append(t.rgb(shade, ch))
+        return "".join(out)
+
     def _spin(self) -> None:
-        frames = self.FRAMES if self.console.theme.unicode else self.ASCII_FRAMES
+        t = self.console.theme
+        frames = self.FRAMES if t.unicode else self.ASCII_FRAMES
         i = 0
         while not self._stop.is_set():
-            frame = frames[i % len(frames)]
-            elapsed = time.time() - self._start
-            text = f"  {frame} {self.message}  {elapsed:.1f}s"
+            now = time.time()
+            if not self._fixed and now - self._verb_at > 2.6:
+                self._verb = random.choice(self.VERBS)
+                self._verb_at = now
+            label = self.verb or self._verb
+            frame = t.ok(frames[i % len(frames)])
+            body = self._shimmer(label, i * 0.55) if t.unicode else t.muted(label)
+            elapsed = now - self._start
+            clock = t.faint(f"{elapsed:.1f}s")
+            text = f"  {frame} {body}… {clock}"
             self.console._progress_active = True
-            self.console.write("\r" + self.console.theme.muted(text[: self.console.theme.width - 1]))
+            self.console.write("\r" + self.console.clip(text, t.width - 1))
             i += 1
-            self._stop.wait(0.08)
+            self._stop.wait(0.09)
         self.console.clear_progress()
 
     def set_message(self, message: str) -> None:

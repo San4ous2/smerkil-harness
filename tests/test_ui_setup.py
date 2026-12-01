@@ -460,6 +460,42 @@ class TestProviderQuirks(unittest.TestCase):
         self.assertLessEqual(len(brief_error("x" * 300, 40)), 40)
 
 
+class TestBrandTheme(unittest.TestCase):
+    def _console(self, width=80):
+        import io
+        from smerkil.ui import Console, Theme
+        t = Theme(enabled=True, unicode_ok=True)
+        t.width = width
+        return Console(theme=t, stream=io.StringIO())
+
+    def test_accent_is_the_site_green(self):
+        from smerkil.ui import Theme
+        t = Theme(enabled=True, unicode_ok=True)
+        self.assertEqual(t.PALETTE["accent"].lower(), "#22c55e")
+
+    def test_gradient_colours_every_visible_character(self):
+        c = self._console()
+        out = c.theme.gradient("SMERKIL")
+        self.assertEqual(c.visible_len(out), 7)
+        self.assertGreater(out.count("\033["), 7)
+
+    def test_tool_rail_never_wraps(self):
+        c = self._console(width=40)
+        c.tool_start("read_file", 'path="/a/very/long/path/that/keeps/going/forever.txt"')
+        c.tool_end("read_file", True, "x" * 200, ms=12)
+        for line in c.stream.getvalue().splitlines():
+            self.assertLess(c.visible_len(line), 40, line)
+
+    def test_non_tty_spinner_prints_one_plain_line(self):
+        c = self._console()
+        with c.spinner(""):
+            pass
+        out = c.stream.getvalue()
+        self.assertIn("…", out)
+        self.assertEqual(out.count("\n"), 1, "no animation frames without a TTY")
+        self.assertNotIn("\r", out)
+
+
 class TestBoxGeometry(unittest.TestCase):
     def test_box_never_exceeds_the_terminal_width(self):
         from smerkil.ui import Console, Theme
