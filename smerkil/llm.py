@@ -117,13 +117,19 @@ class LLMClient:
             p = dict(payload, model=model)
             try:
                 if on_delta is not None or on_tool is not None:
-                    stream_payload = dict(p, stream=True)
+                    stream_payload = dict(p, stream=True,
+                                          stream_options={"include_usage": True})
                     try:
                         out = self._request(stream_payload, on_delta, max_attempts,
                                             on_tool=on_tool)
                     except LLMError as e:
                         msg = str(e)
-                        if "stream" in msg.lower() or "SSE" in msg or "event-stream" in msg:
+                        low = msg.lower()
+                        if "stream_options" in low or "unrecognized" in low or "unknown field" in low:
+                            # endpoint doesn't know include_usage → same request without it
+                            out = self._request(dict(p, stream=True), on_delta,
+                                                max_attempts, on_tool=on_tool)
+                        elif "stream" in low or "SSE" in msg or "event-stream" in msg:
                             # endpoint lacks stream support → plain request
                             out = self._request(dict(p, stream=False), None, max_attempts)
                         else:
@@ -206,6 +212,7 @@ class LLMClient:
                   on_tool: Optional[Callable[[str, str], None]] = None) -> Dict[str, Any]:
         content_parts: List[str] = []
         tool_calls: Dict[int, Dict[str, Any]] = {}
+        id_to_idx: Dict[str, int] = {}
         _tool_emitted: set = set()  # (idx, len(args_emitted)) for delta callback
         role = None
         usage: Dict[str, Any] = {}
@@ -247,12 +254,32 @@ class LLMClient:
                             except Exception:
                                 pass  # callbacks must never break the stream
                     for tc in delta.get("tool_calls") or []:
-                        idx = int(tc.get("index", 0) or 0)
+                        # Providers disagree about deltas: OpenAI numbers them
+                        # with `index`, Gemini's compat layer often sends only
+                        # an `id` per call. Keying on `index` alone merged two
+                        # separate calls into "list_dirlist_dir".
+                        tid = tc.get("id") or ""
+                        if tid:
+                            if tid not in id_to_idx:
+                                id_to_idx[tid] = (max(tool_calls) + 1) if tool_calls else 0
+                            idx = id_to_idx[tid]
+                        elif tc.get("index") is not None:
+                            idx = int(tc["index"] or 0)
+                        elif tool_calls:
+                            idx = max(tool_calls)  # still streaming the last call
+                        else:
+                            idx = 0
                         slot = tool_calls.setdefault(idx, {
                             "id": "", "type": "function",
                             "function": {"name": "", "arguments": ""}})
                         if tc.get("id"):
                             slot["id"] = tc["id"]
+                        # Gemini signs its function calls; dropping the signature
+                        # makes the next request fail with "missing
+                        # thought_signature". Keep every non-standard field.
+                        for key, value in tc.items():
+                            if key not in ("index", "id", "type", "function"):
+                                slot[key] = value
                         fn = tc.get("function") or {}
                         if fn.get("name"):
                             slot["function"]["name"] += fn["name"]

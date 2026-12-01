@@ -105,7 +105,7 @@ class RunShell(Tool):
     _FORBIDDEN = set(";|&`$><\n\\'\"(){}[]*?~!#")
 
     # optional live-output callback: fn(line) — set by the CLI/chat runner
-    on_line = None
+    on_line: Optional[Callable[[str], None]] = None
 
     def run(self, command: str = "", timeout: int = 60, **_: Any) -> str:
         if not self.allow_shell:

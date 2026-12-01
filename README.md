@@ -6,6 +6,17 @@ Zero dependencies — stdlib only. Model-agnostic (any OpenAI-compatible endpoin
 ```bash
 curl -fsSL https://smerkil-technologies.vercel.app/install.sh | bash
 
+# first run: pick a provider, paste your key, any base URL you like.
+# the wizard probes the endpoint and sends one live message before it says "ok"
+smerkil init
+
+# ...or answer it all in one line (no prompts)
+smerkil init work --base-url https://generativelanguage.googleapis.com/v1beta \
+                 --model gemini-2.5-flash --key "$GEMINI_API_KEY"
+
+# just run it — no arguments = the chat UI
+smerkil
+
 # scaffold an agent with a role preset
 smerkil new my-agent --role coder   # general|coder|researcher|reviewer|writer
 
@@ -33,6 +44,34 @@ smerkil trace list
 smerkil trace my-agent --show <run-id>
 ```
 
+## Providers and base URLs
+
+Any endpoint that speaks `POST {base_url}/chat/completions` works. `smerkil init`
+writes both `base_url` and `api_key_env` into `agent.yaml`; you can also pass
+`--base-url` / `--model` on the command line for a single run, or set
+`SMERKIL_BASE_URL`.
+
+| Provider | base_url | key env |
+|---|---|---|
+| Google AI Studio (Gemini) | `https://generativelanguage.googleapis.com/v1beta/openai` | `GEMINI_API_KEY` |
+| OpenAI | `https://api.openai.com/v1` | `OPENAI_API_KEY` |
+| OpenRouter | `https://openrouter.ai/api/v1` | `OPENROUTER_API_KEY` |
+| DeepSeek | `https://api.deepseek.com/v1` | `DEEPSEEK_API_KEY` |
+| Groq | `https://api.groq.com/openai/v1` | `GROQ_API_KEY` |
+| Mistral | `https://api.mistral.ai/v1` | `MISTRAL_API_KEY` |
+| Ollama (local) | `http://localhost:11434/v1` | — |
+| anything else | your own URL | any name you pick |
+
+A URL is normalised for you: a bare host gets `https://`, a trailing
+`/chat/completions` is dropped, and `generativelanguage.googleapis.com`
+gets the `/v1beta/openai` compatibility path appended. If `base_url` is missing
+but `api_key_env` is a known provider key (`GEMINI_API_KEY`, `GROQ_API_KEY`, …),
+the endpoint is inferred from the key — that is why a Google key no longer
+fails against the OpenAI default.
+
+Keys are stored in `~/.smerkil/credentials.env` (mode 0600) and never printed
+back in full.
+
 ## What's inside
 
 - **Tool loop runtime** — deterministic loop, parallel tool execution (a thread pool runs all tool calls from one model turn concurrently, results appended in deterministic order), token & turn budgets, hard stop on runaway loops.
@@ -54,6 +93,38 @@ smerkil trace my-agent --show <run-id>
 - **Memory & state** — per-agent working memory, durable notes (`memory.md`), carried across runs.
 - **Evals** — scenario suites (`evals.yaml`) with grounded-expectation checks; non-zero exit on regression. Ships role-aware scenarios covering planning and parallel tool calls.
 - **Traces** — every run saved as JSONL (`workspace/traces/runs.jsonl`) plus per-run JSON with metadata: run id, per-step serving model, timestamps, token totals, compaction count. Pretty-print with `smerkil trace <name> --show <id>`.
+
+## The terminal UI
+
+`smerkil` with no arguments opens the chat UI: a banner with the active
+endpoint/model/workspace, streamed answers, a rail for every tool call
+(`⚙ name key=value` → `✓` or `✗ error`), a live status line after each turn
+(model · tokens in/out · dollars · elapsed), and a spinner while the model is
+thinking. Colour and box-drawing appear only on a TTY: pipe the output or pass
+`--plain` and you get one flat header line plus plain text, no escapes.
+
+```
+smerkil                 # chat UI on the default agent
+smerkil init            # provider / base URL / key / model wizard
+smerkil doctor          # does this URL+key+model actually answer?
+smerkil --plain         # monochrome, no box drawing
+smerkil --base-url https://api.groq.com/openai/v1 --model llama-3.3-70b-versatile
+```
+
+Inside the UI:
+
+| command | what it does |
+|---|---|
+| `/help` | list commands |
+| `/model [name]` | show or switch model (persisted to agent.yaml) |
+| `/endpoint [url]` | show or change the base URL — any OpenAI-compatible one |
+| `/setup` | re-run the provider wizard |
+| `/tools` | tools this agent may call |
+| `/tokens` | token + dollar usage for the session, with a budget bar |
+| `/status` | endpoint, model, workspace, where the key came from |
+| `/verbose` | toggle full tool results |
+| `/clear` | forget the conversation, keep durable memory |
+| `/exit` | leave |
 
 ## CLI reference
 

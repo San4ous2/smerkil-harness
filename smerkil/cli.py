@@ -16,6 +16,19 @@ from .agent import Agent
 from .config import AgentConfig, load_config_text
 from .memory import MemoryStore
 from .mcp import load_mcp_config
+from .providers import (
+    PROVIDERS,
+    apply_credentials,
+    set_current_agent,
+    credential_source,
+    default_agent_name,
+    detect_provider,
+    lookup_api_key,
+    mask_key,
+    normalize_base_url,
+    probe_endpoint,
+)
+from .ui import Console, console_from_env
 
 # ---------------- ANSI colors ----------------
 _IS_TTY = sys.stdout.isatty()
@@ -147,11 +160,22 @@ scenarios:
 
 
 def _agent_dir(name: str) -> Path:
-    return Path.cwd() / name
+    """Agents live in ./<name>, but `smerkil init` with no name installs a
+    global default under $SMERKIL_HOME/agents — resolve both, local first.
+    An empty name means "whatever the user set up last"."""
+    name = name or default_agent_name()
+    local = Path.cwd() / name
+    if (local / "agent.yaml").exists():
+        return local
+    home = Path(os.environ.get("SMERKIL_HOME") or (Path.home() / ".smerkil"))
+    global_dir = home / "agents" / name
+    if (global_dir / "agent.yaml").exists():
+        return global_dir
+    return local
 
 
 def cmd_new(args: argparse.Namespace) -> int:
-    d = _agent_dir(args.name)
+    d = _agent_dir(getattr(args, "name", None) or default_agent_name())
     if d.exists() and any(d.iterdir()):
         print(red(f"error: '{args.name}' already exists and is not empty"), file=sys.stderr)
         return 1
@@ -277,7 +301,7 @@ def cmd_replay(args: argparse.Namespace) -> int:
     what happened, in order. `--tools-only` skips model prose, `--json` emits
     the raw trace, `-q/--quiet` prints just the final answer.
     """
-    d = _agent_dir(args.name)
+    d = _agent_dir(getattr(args, "name", None) or default_agent_name())
     traces = _trace_dir(d)
     if traces is None:
         print(red("no traces yet for this agent"))
@@ -831,7 +855,7 @@ def cmd_report(args: argparse.Namespace) -> int:
     agents_root = Path(os.environ.get("SMERKIL_HOME", Path.home() / ".smerkil")) / "agents"
     names: list[Path] = []
     if getattr(args, "name", None):
-        d = _agent_dir(args.name)
+        d = _agent_dir(getattr(args, "name", None) or default_agent_name())
         if d.exists():
             names = [d]
     elif agents_root.exists():
@@ -1026,82 +1050,115 @@ def _trace_show(traces: Path, show: str) -> int:
 
 
 # ---------------- chat (interactive REPL) ----------------
+def _console(args: argparse.Namespace) -> Console:
+    """One console per command; —plain or a pipe disables colour."""
+    plain = bool(getattr(args, "plain", False))
+    return console_from_env(plain=plain or not sys.stdout.isatty())
+
+
+def _ensure_agent(args: argparse.Namespace, name: str, console: Console) -> Path:
+    """Return the agent dir, running the wizard when nothing is configured."""
+    from .setup import resolve_agent_dir, run_wizard
+
+    d = resolve_agent_dir(name)
+    if not (d / "agent.yaml").exists():
+        if not sys.stdin.isatty():
+            console.error(f"no agent.yaml in {d} and stdin is not a terminal")
+            console.hint("  run: smerkil init")
+            raise SystemExit(2)
+        console.hint(f"no agent found at {d} — let's set one up (2 questions)")
+        d = run_wizard(console, agent_dir=d, name=name)
+    return d
+
+
+def _apply_overrides(cfg: AgentConfig, args: argparse.Namespace) -> AgentConfig:
+    """Runtime-only overrides from the command line (agent.yaml untouched)."""
+    base_url = getattr(args, "base_url", None)
+    model = getattr(args, "model", None)
+    if base_url:
+        cfg.base_url = normalize_base_url(base_url)
+    if model:
+        cfg.model = model
+    return cfg
+
+
 def cmd_chat(args: argparse.Namespace) -> int:
-    d, cfg = _load(args.name)
-    print(bold(f"smerkil chat — {cfg.name} ({cfg.model})"))
-    print(dim("Type a message; /exit or Ctrl-D to quit, /reset to clear context, "
-              "/tokens to show budget.\n"))
-    workspace = d / "workspace"
+    """Interactive chat with the polished TUI (streaming prose + tool rail)."""
+    from .tui import ChatSession
 
-    tool_stream = {"open": False}  # is a tool-call header currently printed?
+    console = _console(args)
+    d = _ensure_agent(args, args.name, console)
+    data = load_config_text((d / "agent.yaml").read_text(encoding="utf-8"))
+    cfg = _apply_overrides(AgentConfig.from_dict(data, d.name, d), args)
+    session = ChatSession(console, d, cfg, max_turns=args.max_turns or 8)
+    return session.run()
 
-    def on_delta(piece: str) -> None:
-        if tool_stream["open"]:
-            sys.stdout.write("\n")
-            tool_stream["open"] = False
-        sys.stdout.write(piece)
-        sys.stdout.flush()
 
-    def on_tool(name: str, args_fragment: str) -> None:
-        # live tool-call stream: `⚙ name(args…` grows as arguments arrive;
-        # on_delta closes the line before printing content tokens
-        if not tool_stream["open"]:
-            sys.stdout.write(dim(f"  ⚙ {name}("))
-            tool_stream["open"] = True
-        sys.stdout.write(dim(args_fragment))
-        sys.stdout.flush()
+def cmd_ui(args: argparse.Namespace) -> int:
+    """`smerkil` with no subcommand: the chat TUI on the default agent."""
+    from .tui import ChatSession
 
-    def on_shell_line(line: str) -> None:
-        sys.stdout.write(dim(f"  | {line}"))
-        sys.stdout.flush()
+    console = _console(args)
+    name = getattr(args, "name", None) or default_agent_name()
+    d = _ensure_agent(args, name, console)
+    data = load_config_text((d / "agent.yaml").read_text(encoding="utf-8"))
+    cfg = AgentConfig.from_dict(data, d.name, d)
+    cfg = _apply_overrides(cfg, args)
+    session = ChatSession(console, d, cfg, max_turns=args.max_turns or 8)
+    return session.run()
 
-    agent = Agent(cfg, workspace, on_token=on_delta if _IS_TTY else None,
-                  on_tool_delta=on_tool if _IS_TTY else None)
-    # session budget: accumulate across chat turns (guardrails from agent.yaml)
-    from .budget import Budget
-    agent.session_budget = Budget(cfg.guardrails.max_tokens,
-                                  cfg.guardrails.max_usd).model(cfg.model)
-    # live shell output: wire the runner callback into the run_shell tool
-    shell_tool = agent.tools.get("run_shell")
-    if shell_tool is not None and _IS_TTY:
-        shell_tool.on_line = on_shell_line
-    history: list = []  # full API transcript carried across chat turns
-    try:
-        while True:
-            try:
-                user = input(green("you> ") if _IS_TTY else "you> ").strip()
-            except EOFError:
-                break
-            if not user:
-                continue
-            if user in ("/exit", "/quit"):
-                break
-            if user == "/reset":
-                history.clear()
-                print(dim("context cleared"))
-                continue
-            if user == "/tokens":
-                sb = agent.session_budget
-                if sb is not None:
-                    print(dim(f"  session: prompt={sb.prompt_tokens} "
-                              f"completion={sb.completion_tokens} "
-                              f"usd={sb.usd_spent:.4f} "
-                              f"(limit {sb.max_tokens} tok / ${sb.max_usd})"))
-                b = agent.trace.get("budget", {})
-                print(dim(f"  last run: prompt={b.get('prompt_tokens', 0)} "
-                          f"completion={b.get('completion_tokens', 0)}"))
-                continue
-            if _IS_TTY:
-                print()
-            result = agent.run(user, max_turns=args.max_turns, history=history)
-            history.append({"role": "assistant", "content": result})
-            if not _IS_TTY:
-                print(result)
-            else:
-                print()  # streaming already printed deltas; newline after
-    except KeyboardInterrupt:
-        print(dim("\ninterrupted"))
+
+def cmd_init(args: argparse.Namespace) -> int:
+    """Provider wizard: any base URL, any key, verified before it's trusted."""
+    from .setup import resolve_agent_dir, run_wizard
+
+    console = _console(args)
+    if getattr(args, "list_providers", False):
+        console.line()
+        rows = [f"{p['label']:<44} {p['base_url'] or '(you provide)'}"
+                for p in PROVIDERS]
+        console.box("providers", rows)
+        console.hint("  every one of them is optional — 'Custom endpoint' takes any "
+                     "OpenAI-compatible URL")
+        return 0
+
+    d = resolve_agent_dir(getattr(args, "name", None))
+    name = d.name
+    base_url = getattr(args, "base_url", None)
+    model = getattr(args, "model", None)
+    key_env = getattr(args, "key_env", None)
+    api_key = getattr(args, "key", None)
+
+    if base_url and (api_key or model):
+        # non-interactive path: enough flags to configure without prompts
+        from .setup import scaffold
+        from .providers import save_credential, update_agent_yaml
+
+        cfg_path = scaffold(d, name)
+        url = normalize_base_url(base_url)
+        provider = detect_provider(url)
+        key_env = key_env or (provider or {}).get("key_env") or "SMERKIL_API_KEY"
+        values = {"base_url": url, "api_key_env": key_env}
+        if model:
+            values["model"] = model
+        update_agent_yaml(cfg_path, values)
+        if api_key:
+            save_credential(key_env, api_key)
+        ok, message, _ = probe_endpoint(url, api_key or lookup_api_key(key_env, d))
+        console.line("  " + (console.theme.ok("✓ ") if ok else console.theme.warn("! "))
+                     + message)
+        set_current_agent(name)
+        console.line(f"  wrote {cfg_path}")
+        return 0 if ok else 1
+
+    if not sys.stdin.isatty() and not getattr(args, "list_providers", False):
+        console.error("setup needs an interactive terminal")
+        console.hint("  non-interactive: smerkil init --base-url URL --key KEY "
+                     "[--model M --key-env NAME]")
+        return 2
+    run_wizard(console, agent_dir=d, name=name)
     return 0
+
 
 
 # ---------------- serve (HTTP API) ----------------
@@ -1161,7 +1218,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     print(f"  python:    {sys.version.split()[0]}")
 
     # env vars
-    name = args.name
+    name = getattr(args, "name", None) or default_agent_name()
     key_env = "SMERKIL_API_KEY"
     base_url = os.environ.get("SMERKIL_BASE_URL", "")
     model = os.environ.get("SMERKIL_MODEL", "")
@@ -1189,30 +1246,35 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     else:
         print("  mcp:       none (add mcp.json to attach MCP tools)")
 
-    has_key = bool(os.environ.get(key_env))
-    print(f"  api key:   {green(f'{key_env} set') if has_key else red(f'{key_env} NOT set')}")
+    has_key = bool(os.environ.get(key_env)) or bool(lookup_api_key(key_env, Path.cwd() / name if name else None))
+    key_source = credential_source(key_env)
+    if not key_source and has_key:
+        key_source = "credential store"
+    print(f"  api key:   " + (green(f"{key_env} set ({mask_key(lookup_api_key(key_env, Path.cwd() / name if name else None))}, {key_source})")
+                              if has_key else red(f"{key_env} NOT set — run: smerkil init")))
+    if base_url:
+        provider = detect_provider(base_url)
+        print(f"  provider:  {green(provider['label']) if provider else yellow('custom endpoint')}")
 
-    # model reachability
-    if has_key and base_url:
-        try:
-            req = urllib.request.Request(
-                base_url.rstrip("/") + "/models",
-                headers={"Authorization": f"Bearer {os.environ[key_env]}"})
-            with urllib.request.urlopen(req, timeout=10) as resp:
-                body = json.loads(resp.read().decode())
-                n = len(body.get("data", []))
-            print(f"  endpoint:  {green('reachable')} — {base_url} ({n} models listed)")
+    # model reachability (proves the URL+key pair, not just their presence)
+    if base_url:
+        api_key = lookup_api_key(key_env, Path.cwd() / name if name else None)
+        ok_probe, message, ids = probe_endpoint(base_url, api_key)
+        if ok_probe:
+            print(f"  endpoint:  {green('reachable')} — {base_url} · {message}")
             if model:
-                ids = {m.get("id") for m in body.get("data", [])}
-                if model in ids:
+                if not ids or model in ids:
                     print(f"  model:     {green(model + ' available')}")
                 else:
                     print(yellow(f"  model:     '{model}' not in endpoint list (may still work)"))
-        except Exception as e:
-            print(red(f"  endpoint:  unreachable — {e}"))
+        else:
+            print(red(f"  endpoint:  {message}"))
+            if "rejected" in message:
+                print(yellow("             the URL is right but the key is wrong/expired — "
+                             "re-run: smerkil init"))
             ok = False
     else:
-        print(yellow("  endpoint:  skipped (set key + base_url)"))
+        print(yellow("  endpoint:  skipped (set base_url in agent.yaml or run: smerkil init)"))
 
     # workspace health
     if name:
@@ -1230,9 +1292,40 @@ def cmd_doctor(args: argparse.Namespace) -> int:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(prog="smerkil", description="SMERKIL Agent harness")
+    # shared flags accepted BOTH before and after a subcommand, because
+    # `smerkil init --model x` is what people actually type
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument("--plain", action="store_true",
+                        help="no colour, no box drawing (also implied when piped)")
+    common.add_argument("--model", default=None, help="override the model for this run")
+    common.add_argument("--base-url", default=None,
+                        help="override the API base URL for this run "
+                             "(any OpenAI-compatible endpoint)")
+
+    parser = argparse.ArgumentParser(
+        prog="smerkil",
+        description="SMERKIL Agent harness — run `smerkil` with no arguments for the chat UI",
+        parents=[common],
+    )
     parser.add_argument("--version", action="version", version=f"smerkil {__version__}")
-    sub = parser.add_subparsers(dest="command", required=True)
+    sub = parser.add_subparsers(dest="command", required=False)
+
+    p_init = sub.add_parser("init", parents=[common],
+                            help="first-run setup: provider, base URL, key, model")
+    p_init.add_argument("name", nargs="?", default=None,
+                        help="agent name (default: 'default' agent under ~/.smerkil/agents)")
+    p_init.add_argument("--key", default=None, help="non-interactive: API key to store")
+    p_init.add_argument("--key-env", default=None, help="env var name to store the key under")
+    p_init.add_argument("--list-providers", action="store_true",
+                        help="print the built-in provider presets and exit")
+    p_init.set_defaults(fn=cmd_init)
+    sub.add_parser("setup", help="alias for init").set_defaults(fn=cmd_init)
+
+    p_ui = sub.add_parser("ui", parents=[common],
+                          help="chat TUI on the default agent (same as `smerkil`)")
+    p_ui.add_argument("name", nargs="?", default=None)
+    p_ui.add_argument("--max-turns", type=int, default=8)
+    p_ui.set_defaults(fn=cmd_ui)
 
     p_new = sub.add_parser("new", help="scaffold a new agent")
     p_new.add_argument("name")
@@ -1258,8 +1351,9 @@ def main() -> int:
     p_trace.add_argument("--show", default=None, help="pretty-print a specific trace (id or file)")
     p_trace.set_defaults(fn=cmd_trace)
 
-    p_chat = sub.add_parser("chat", help="interactive chat with an agent (streaming)")
-    p_chat.add_argument("name")
+    p_chat = sub.add_parser("chat", parents=[common],
+                             help="interactive chat with an agent (streaming)")
+    p_chat.add_argument("name", nargs="?", default=None)
     p_chat.add_argument("--max-turns", type=int, default=8)
     p_chat.set_defaults(fn=cmd_chat)
 
@@ -1348,11 +1442,26 @@ def main() -> int:
     p_serve.set_defaults(fn=cmd_serve)
 
     args = parser.parse_args()
+    # keys written by `smerkil init` (~/.smerkil/credentials.env) become visible
+    # to every code path that reads os.environ — real env vars still win
+    apply_credentials()
+    if not getattr(args, "fn", None):
+        # bare `smerkil` = the chat TUI (like `hermes`, no subcommand needed)
+        args.fn = cmd_ui
+        for attr, value in (("name", None), ("max_turns", 8)):
+            if not hasattr(args, attr):
+                setattr(args, attr, value)
     try:
         return args.fn(args)
     except KeyboardInterrupt:
         print("\ninterrupted")
         return 130
+    except SystemExit as e:
+        # SystemExit(text) from _load etc. — print the message, not a traceback
+        if e.code not in (0, None) and isinstance(e.code, str):
+            print(e.code, file=sys.stderr)
+            return 2
+        return int(e.code or 0)
 
 
 if __name__ == "__main__":

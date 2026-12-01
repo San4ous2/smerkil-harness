@@ -86,13 +86,29 @@ class Guardrails:
         if not isinstance(d, dict):
             d = {}
         budget = d.get("budget") if isinstance(d.get("budget"), dict) else {}
+
+        def _pick(*keys: str, default: Any) -> Any:
+            """Accept both the documented shape (budget.tokens) and the obvious
+            one (max_tokens) so a hand-written agent.yaml isn't silently ignored."""
+            for source in (budget, d):
+                for key in keys:
+                    if isinstance(source, dict) and source.get(key) is not None:
+                        return source[key]
+            return default
+
         return cls(
-            max_tokens=int(budget.get("tokens", cls.max_tokens)),
-            max_usd=float(budget.get("usd", cls.max_usd)),
+            max_tokens=int(_pick("tokens", "max_tokens", default=cls.max_tokens)),
+            max_usd=float(_pick("usd", "max_usd", "max_cost", default=cls.max_usd)),
             max_turns=int(d.get("max_turns", cls.max_turns)),
             sandbox_strict=bool(d.get("sandbox", strict_default)),
             allow_shell=bool(d.get("allow_shell", False)),
         )
+
+
+def _clean_model(model: str) -> str:
+    """Strip a `models/` listing prefix — endpoints accept the short id."""
+    model = (model or "").strip()
+    return model[len("models/"):] if model.startswith("models/") else model
 
 
 @dataclass
@@ -116,27 +132,53 @@ class AgentConfig:
     def from_dict(cls, d: Dict[str, Any], name: str, agent_dir: Optional[Path] = None) -> "AgentConfig":
         base = cls._defaults()
         memory = d.get("memory") if isinstance(d.get("memory"), dict) else {}
+        api_key_env = str(d.get("api_key_env", base.api_key_env))
         base_url = str(d.get("base_url", "") or os.environ.get("SMERKIL_BASE_URL", ""))
+        if base_url:
+            # normalize whatever the user wrote (bare host, /chat/completions
+            # suffix, Gemini URL missing /openai) — see providers.normalize_base_url
+            try:
+                from .providers import normalize_base_url
+                base_url = normalize_base_url(base_url)
+            except Exception:
+                base_url = base_url.rstrip("/")
+        else:
+            # Derive the endpoint from the key variable: a Google AI Studio key
+            # (GEMINI_API_KEY) implies the Gemini OpenAI-compatible endpoint.
+            try:
+                from .providers import KEY_ENV_TO_BASE_URL
+                base_url = KEY_ENV_TO_BASE_URL.get(api_key_env, "")
+            except Exception:
+                base_url = ""
         if not base_url:
             # last resort: path-relative discovery of a local router config (no network)
             base_url = "https://api.openai.com/v1"
         return cls(
             name=name,
-            model=str(d.get("model", base.model)),
+            model=_clean_model(str(d.get("model", base.model))),
             fallback_models=[str(m) for m in (d.get("fallback_models") or []) if str(m).strip()],
             system=str(d.get("system", base.system)),
             tools=list(d.get("tools", base.tools)),
             guardrails=Guardrails.from_dict(d.get("guardrails", {})),
             memory={str(k): str(v) for k, v in memory.items()},
             base_url=base_url,
-            api_key_env=str(d.get("api_key_env", base.api_key_env)),
+            api_key_env=api_key_env,
             temperature=float(d.get("temperature", base.temperature)),
         )
 
     def resolve_api_key(self) -> str:
         key = os.environ.get(self.api_key_env, "")
         if not key:
+            # credential store written by `smerkil init` (~/.smerkil/, 0600)
+            try:
+                from .providers import apply_credentials, lookup_api_key
+                apply_credentials()
+                key = lookup_api_key(self.api_key_env)
+            except Exception:
+                key = ""
+        if not key:
             raise RuntimeError(
                 f"API key env '{self.api_key_env}' is not set. export {self.api_key_env}=<key>"
+                "  (or run: smerkil init)"
             )
         return key

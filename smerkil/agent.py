@@ -49,12 +49,17 @@ class Agent:
                  compactor: Optional[Compactor] = None,
                  on_token: Optional[Callable[[str], None]] = None,
                  on_tool_delta: Optional[Callable[[str, str], None]] = None,
+                 on_event: Optional[Callable[[str, Dict[str, Any]], None]] = None,
                  stream: bool = True):
         self.cfg = config
         self.workspace = workspace
         self.depth = depth
         self.on_token = on_token
         self.on_tool_delta = on_tool_delta
+        # Structured progress events for front-ends (TUI/JSON logs). Kinds:
+        # run_start, turn_start, tool_start, tool_end, run_end, final.
+        # Never required — every emit is wrapped so a UI bug can't kill a run.
+        self.on_event = on_event
         self.session_budget: Optional[Budget] = None  # chat mode: set by CLI
         self.stream = stream and on_token is not None
         self.sandbox = Sandbox(workspace, strict=config.guardrails.sandbox_strict)
@@ -158,6 +163,15 @@ class Agent:
         }
 
     # ---------------- LLM I/O ----------------
+    def _emit(self, kind: str, **payload: Any) -> None:
+        """Best-effort progress event for front-ends."""
+        if self.on_event is None or self.depth > 0:
+            return
+        try:
+            self.on_event(kind, payload)
+        except Exception:
+            pass  # a broken UI must never break a run
+
     def _chat(self, messages: List[Dict[str, Any]]) -> Dict[str, Any]:
         payload: Dict[str, Any] = {
             "model": self.cfg.model,
@@ -244,6 +258,7 @@ class Agent:
                 break
 
             messages = self.compactor.maybe_compact(messages)
+            self._emit("turn_start", turn=turn)
 
             resp = self._chat(messages)
             usage = resp.get("usage", {}) or {}
@@ -263,6 +278,9 @@ class Agent:
                     self.alerts.check()
                 except Exception:
                     pass
+            self._emit("usage", prompt_tokens=budget.prompt_tokens,
+                       completion_tokens=budget.completion_tokens,
+                       usd=budget.usd_spent, model=served_by, turn=turn)
 
             choice = resp["choices"][0]
             msg = choice["message"]
@@ -320,6 +338,8 @@ class Agent:
             triplets = [(c.get("id", f"call_{i}"), c["function"]["name"],
                          str(c["function"].get("arguments", "")))
                         for i, c in enumerate(calls)]
+            for _cid, _name, _args in triplets:
+                self._emit("tool_start", name=_name, args=_args[:400])
 
             # tool_before hooks act as a GATE: non-zero exit blocks the call
             blocked: Dict[str, str] = {}
@@ -362,6 +382,9 @@ class Agent:
                     "turn": turn, "name": name, "args": args[:500],
                     "result": str(result)[:2000],
                 })
+                _rtext = str(result)
+                self._emit("tool_end", name=name, ok=not _rtext.startswith('{"error"'),
+                           result=_rtext[:600])
                 messages.append({
                     "role": "tool",
                     "tool_call_id": call_id,
@@ -394,6 +417,8 @@ class Agent:
         }
         if self.depth == 0:
             self._save_trace()
+        self._emit("final", text=str(final_text), stop_reason=str(self.trace["stop_reason"]),
+                   totals=dict(self.trace["totals"]))
         try:
             self.mcp.close()
         except Exception:
