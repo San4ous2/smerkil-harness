@@ -355,12 +355,16 @@ class ChatSession:
     # ---------------- main loop ----------------
     def run(self) -> int:
         t = self.console.theme
+        history: List[str] = []
+        hint = (f"{t.accent('/help')} {t.muted('commands')}   "
+                f"{t.muted('/exit')} {t.muted('to leave')}   "
+                f"{t.muted('↑↓')} {t.muted('history')}")
         try:
             while True:
                 try:
-                    if self.console.theme.enabled:
-                        self.console.user_prompt()
-                    raw = input("").rstrip()
+                    raw = self.console.input_box(
+                        hint=hint, title=f"smerkil · {self.cfg.model}",
+                        history=history).rstrip()
                 except EOFError:
                     self.console.line()
                     break
@@ -370,6 +374,8 @@ class ChatSession:
                 text = raw.strip()
                 if not text:
                     continue
+                if text not in history:
+                    history.append(text)
                 if text.startswith("/"):
                     if not self.handle_command(text):
                         break

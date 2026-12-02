@@ -179,13 +179,13 @@ class Theme:
         uni = {"tl": "╭", "tr": "╮", "bl": "╰", "br": "╯", "h": "─", "v": "│",
                "tee": "├", "dot": "·", "bullet": "•", "arrow": "›", "diamond": "◆",
                "spark": "✦", "check": "✓", "cross": "✗", "gear": "⚙",
-               "star": "✻", "branch": "⎿", "pill": "⏺", "ring": "◯",
-               "bar_on": "█", "bar_off": "░"}
+               "star": "✻", "branch": "⎿", "pill": "▌", "ring": "◯",
+               "bar_on": "█", "bar_off": "░", "mark": "▌", "cursor": "▮"}
         asc = {"tl": "+", "tr": "+", "bl": "+", "br": "+", "h": "-", "v": "|",
                "tee": "+", "dot": ".", "bullet": "*", "arrow": ">", "diamond": "*",
                "spark": "*", "check": "+", "cross": "x", "gear": "*",
-               "star": "*", "branch": "\\", "pill": "o", "ring": "o",
-               "bar_on": "#", "bar_off": "."}
+               "star": "*", "branch": "\\", "pill": "|", "ring": "o",
+               "bar_on": "#", "bar_off": ".", "mark": "|", "cursor": "_"}
         return (uni if self.unicode else asc).get(name, "?")
 
 
@@ -404,6 +404,143 @@ class Console:
         t = self.theme
         self.write("\n" + t.accent(t.bold(t.glyph("arrow"))) + " ")
 
+    # ---- framed prompt (Claude-Code style) ----
+    def input_box(self, hint: str = "", title: str = "smerkil",
+                  history: Optional[List[str]] = None) -> str:
+        """Read one line inside a rounded frame.
+
+        Draws `╭─ smerkil ──╮ │ › text │ ╰──╯` and redraws on every keystroke, so
+        the frame stays closed while you type. Falls back to a plain prompt on
+        pipes, dumb terminals and no-Unicode locales.
+        """
+        t = self.theme
+        keeper = history if history is not None else []
+        interactive = (t.enabled and sys.stdin.isatty() and sys.stdout.isatty()
+                       and os.environ.get("TERM", "") != "dumb")
+        if not interactive:
+            self.user_prompt()
+            return input("")
+        import termios
+        import tty
+
+        width = max(30, t.width)
+        text_room = max(12, width - 6)  # "│ › " + text + " │"
+        arrow = t.accent(t.glyph("arrow"))
+        cursor = t.accent(t.glyph("cursor"))
+        buf: List[str] = []
+        hist_idx = len(keeper)
+        draft = ""
+        rows = 0
+
+        def wrapped() -> List[str]:
+            text = "".join(buf)
+            if not text:
+                return [""]
+            out: List[str] = []
+            cur = ""
+            for word in text.split(" "):
+                while len(word) > text_room:
+                    if cur:
+                        out.append(cur)
+                        cur = ""
+                    out.append(word[:text_room])
+                    word = word[text_room:]
+                candidate = word if not cur else cur + " " + word
+                if len(candidate) <= text_room:
+                    cur = candidate
+                else:
+                    out.append(cur)
+                    cur = word
+            out.append(cur)
+            return out
+
+        def block(cursor_on: bool = True) -> List[str]:
+            h, v = t.glyph("h"), t.glyph("v")
+            label = f" {title} " if title else ""
+            lines = [t.faint(t.glyph("tl") + h) + t.accent(label)
+                     + t.faint(h * max(0, width - 3 - len(label)) + t.glyph("tr"))]
+            chunks = wrapped()
+            for i, chunk in enumerate(chunks):
+                prefix = arrow + " " if i == 0 else "  "
+                last = i == len(chunks) - 1
+                body = prefix + t.text(chunk) + (cursor if last and cursor_on else "")
+                used = self.visible_len(prefix + chunk)
+                if last and cursor_on:
+                    used += 1
+                pad = width - 4 - used
+                lines.append(t.faint(v) + " " + body + " " * max(0, pad) + " " + t.faint(v))
+            lines.append(t.faint(t.glyph("bl") + h * (width - 2) + t.glyph("br")))
+            if hint:
+                lines.append("  " + hint)
+            return lines
+
+        def redraw() -> None:
+            nonlocal rows
+            if rows:
+                self.write(f"\033[{rows}A")
+                for _ in range(rows):
+                    self.write("\033[2K\n")
+                self.write(f"\033[{rows}A")
+            lines = block()
+            self.write("\n".join(lines) + "\n")
+            rows = len(lines)
+
+        fd = sys.stdin.fileno()
+        saved = termios.tcgetattr(fd)
+        try:
+            tty.setcbreak(fd)
+            redraw()
+            while True:
+                ch = sys.stdin.read(1)
+                if ch in ("\r", "\n"):
+                    break
+                if ch == "\x03":
+                    raise KeyboardInterrupt
+                if ch == "\x04":
+                    if not buf:
+                        raise EOFError
+                    continue
+                if ch in ("\x7f", "\x08"):
+                    if buf:
+                        buf.pop()
+                elif ch == "\x1b":
+                    seq = ""
+                    try:
+                        import select
+
+                        while select.select([sys.stdin], [], [], 0.02)[0]:
+                            seq += sys.stdin.read(1)
+                            if len(seq) >= 2:
+                                break
+                    except Exception:
+                        seq = ""
+                    if seq == "[A" and keeper:
+                        if hist_idx == len(keeper):
+                            draft = "".join(buf)
+                        hist_idx = max(0, hist_idx - 1)
+                        buf = list(keeper[hist_idx])
+                    elif seq == "[B" and keeper:
+                        hist_idx = min(len(keeper), hist_idx + 1)
+                        buf = list(draft if hist_idx == len(keeper) else keeper[hist_idx])
+                    elif seq in ("[D", "[C", "[H", "[F"):
+                        pass
+                    else:
+                        continue
+                elif ch.isprintable():
+                    buf.append(ch)
+                redraw()
+        finally:
+            termios.tcsetattr(fd, termios.TCSADRAIN, saved)
+        text = "".join(buf)
+        # final paint without the block cursor
+        if rows:
+            self.write(f"\033[{rows}A")
+            for _ in range(rows):
+                self.write("\033[2K\n")
+            self.write(f"\033[{rows}A")
+        self.write("\n".join(block(cursor_on=False)[:-1] if hint else block(cursor_on=False)) + "\n")
+        return text
+
     def you(self, text: str) -> None:
         t = self.theme
         self.line()
@@ -411,8 +548,9 @@ class Console:
 
     def agent_header(self, name: str = "smerkil") -> None:
         t = self.theme
-        self.write("\n" + t.accent(t.glyph("pill")) + " " +
-                   t.text(t.bold(name)) + t.faint("  "))
+        face = t.accent("(¬‿¬)") if t.unicode else t.accent("(-_-)")
+        self.line()
+        self.line(face + " " + t.text(t.bold(name)))
 
     def tool_start(self, name: str, args: str = "", note: str = "") -> None:
         """`⏺ tool(args)` — the call line, bullet green like a live status."""
