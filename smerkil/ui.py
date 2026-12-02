@@ -189,6 +189,23 @@ class Theme:
         return (uni if self.unicode else asc).get(name, "?")
 
 
+# ---------------- mascot ----------------
+# Smerk: the chips packet. Born from a misheard lyric ("Ernest merkil" ->
+# "чипсы смеркил"), so the mascot is a bag of chips with a permanent smirk.
+MASCOT = [
+    "   ▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄   ",
+    " ▐▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▌ ",
+    " ╭─────────────────╮ ",
+    " │ ◠             ◠ │ ",
+    " │        ‿        │ ",
+    " │     SMERKIL     │ ",
+    " │      chips      │ ",
+    " ╰─────────────────╯ ",
+    " ▐▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▌ ",
+    "   ▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀   ",
+]
+MASCOT_FACE = "(¬‿¬)"  # one-line version for the chat header
+
 # ---------------- console ----------------
 def brief_error(text: object, limit: int = 100) -> str:
     """Turn `LLM unreachable after 4 attempts: HTTP 404: [{"error": {"code":
@@ -374,7 +391,25 @@ class Console:
         meta.extend(extra)
         rows.append("")
         rows.extend(meta)
-        self.box("", rows)
+        self.box("", self._with_mascot(rows))
+
+    def _with_mascot(self, rows: Sequence[str]) -> List[str]:
+        """Put Smerk to the right of the banner text when the terminal is wide
+        enough; otherwise leave the rows alone (no half-drawn mascot)."""
+        t = self.theme
+        if not t.unicode or t.width < 92 or len(rows) < len(MASCOT) + 2:
+            return list(rows)
+        pad = max(self.visible_len(r) for r in rows)
+        art = [t.gradient(line, "#4ADE80", "#16A34A") for line in MASCOT]
+        out: List[str] = []
+        for i, row in enumerate(rows):
+            j = i - 1
+            if 0 <= j < len(art):
+                gap = pad - self.visible_len(row) + 3
+                out.append(row + " " * gap + art[j])
+            else:
+                out.append(row)
+        return out
 
     def status(self, model: str, prompt_tokens: int, completion_tokens: int,
                usd: float, elapsed: float, turns: int = 0, tools: int = 0) -> None:
@@ -548,7 +583,7 @@ class Console:
 
     def agent_header(self, name: str = "smerkil") -> None:
         t = self.theme
-        face = t.accent("(¬‿¬)") if t.unicode else t.accent("(-_-)")
+        face = t.accent(MASCOT_FACE) if t.unicode else t.accent("(-_-)")
         self.line()
         self.line(face + " " + t.text(t.bold(name)))
 
