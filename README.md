@@ -5,6 +5,12 @@ Zero dependencies — stdlib only. Model-agnostic (any OpenAI-compatible endpoin
 
 ## Install
 
+**PyPI (any OS, Python 3.9+)**
+```bash
+pip install smerkil
+# or isolated:  uvx smerkil   /   pipx install smerkil
+```
+
 **Linux / macOS / WSL**
 ```bash
 curl -fsSL https://smerkil-technologies.vercel.app/install.sh | bash
@@ -21,7 +27,7 @@ irm https://smerkil-technologies.vercel.app/install.ps1 | iex
 
 **Any platform, manual**
 ```bash
-pip install --user https://smerkil-technologies.vercel.app/smerkil-0.11.1.tar.gz
+pip install --user https://smerkil-technologies.vercel.app/smerkil-0.11.2.tar.gz
 # or isolated:  uv tool install <tarball>   /   pipx install <tarball>
 ```
 Requires Python 3.10+. The installers verify the tarball's sha256 first.

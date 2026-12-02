@@ -12,49 +12,158 @@ except ImportError:  # pragma: no cover
     yaml = None
 
 
-def _mini_yaml(text: str) -> Dict[str, Any]:
-    """Tiny YAML subset parser (stdlib fallback): top-level keys, nested
-    one-level maps, inline lists. Covers everything agent.yaml needs."""
-    result: Dict[str, Any] = {}
-    current_key = None
-    for raw in text.splitlines():
-        line = raw.split("#", 1)[0].rstrip()
-        if not line.strip():
+def _strip_comment(line: str) -> str:
+    """Cut a trailing `# comment`, but never inside a quoted value."""
+    quote = ""
+    for i, ch in enumerate(line):
+        if quote:
+            if ch == quote:
+                quote = ""
+        elif ch in "\"'":
+            quote = ch
+        elif ch == "#" and (i == 0 or line[i - 1].isspace()):
+            return line[:i].rstrip()
+    return line.rstrip()
+
+
+def _parse_value(value: str) -> Any:
+    """Inline list / inline map / scalar."""
+    if value.startswith("[") and value.endswith("]"):
+        return [_coerce(v.strip()) for v in value[1:-1].split(",") if v.strip()]
+    if value.startswith("{") and value.endswith("}"):
+        inner: Dict[str, Any] = {}
+        for part in value[1:-1].split(","):
+            if ":" in part:
+                ik, _, iv = part.partition(":")
+                inner[ik.strip()] = _coerce(iv.strip())
+        return inner
+    return _coerce(value)
+
+
+def _collect_block(lines: List[str], start: int, parent_indent: int, style: str) -> Any:
+    """Gather a `>` folded / `|` literal block starting at `start`.
+
+    Returns (text, next_index)."""
+    body: List[str] = []
+    child_indent = None
+    i = start
+    while i < len(lines):
+        raw = lines[i]
+        if not raw.strip():
+            body.append("")
+            i += 1
             continue
+        ind = len(raw) - len(raw.lstrip())
+        if ind <= parent_indent:
+            break
+        if child_indent is None:
+            child_indent = ind
+        body.append(raw[child_indent:] if ind >= child_indent else raw.strip())
+        i += 1
+    while body and not body[-1]:
+        body.pop()
+    clip = not style.endswith("-") and not style.endswith("+")
+    if style.startswith("|"):
+        text = "\n".join(body)
+        return (text + "\n" if clip and text else text), i
+    # folded: single newlines become spaces, blank lines become newlines
+    out = [chunk.strip() for chunk in body]
+    folded: List[str] = []
+    for chunk in out:
+        if chunk:
+            if folded and folded[-1] != "\n":
+                folded.append(" ")
+            folded.append(chunk)
+        else:
+            folded.append("\n")
+    text = "".join(folded).strip()
+    return (text + "\n" if clip and text else text), i
+
+
+def _mini_yaml(text: str) -> Dict[str, Any]:
+    """Tiny YAML subset parser (stdlib fallback).
+
+    Supports what a smerkil config actually uses: top-level and nested maps,
+    inline lists/maps, `- ` sequences (scalars and mappings), and `>` / `|`
+    block scalars. Anything fancier needs PyYAML.
+    """
+    lines = [_strip_comment(raw) for raw in text.splitlines()]
+    lines = [ln for ln in lines if ln.strip()]
+
+    root: Dict[str, Any] = {}
+    # (indent, container) — a mapping or a sequence we are currently filling
+    stack: List[Any] = [(-1, root)]
+    i = 0
+    while i < len(lines):
+        line = lines[i]
         indent = len(line) - len(line.lstrip())
-        stripped = line.strip()
-        if indent == 0:
-            key, _, value = stripped.partition(":")
-            key, value = key.strip(), value.strip()
-            if value == "":
-                result[key] = {}
-                current_key = key
-            elif value.startswith("[") and value.endswith("]"):
-                items = [v.strip().strip("'\"") for v in value[1:-1].split(",") if v.strip()]
-                result[key] = items
-                current_key = None
+        content = line.strip()
+        while stack and indent <= stack[-1][0]:
+            stack.pop()
+        if not stack:  # pragma: no cover - defensive
+            stack = [(-1, root)]
+        parent = stack[-1][1]
+
+        if content.startswith("- ") or content == "-":
+            item = content[2:].strip()
+            if not isinstance(parent, list):
+                i += 1
+                continue
+            if item and ":" in item and not item.startswith(("{", "[")):
+                key, _, val = item.partition(":")
+                entry: Dict[str, Any] = {}
+                key = key.strip()
+                val = val.strip()
+                entry[key] = _parse_value(val) if val else {}
+                parent.append(entry)
+                # nested keys of this item are indented under the dash
+                stack.append((indent, entry))
             else:
-                result[key] = _coerce(value)
-                current_key = None
-        elif indent > 0 and current_key is not None and isinstance(result.get(current_key), dict):
-            key, _, value = stripped.partition(":")
-            key, value = key.strip(), value.strip()
-            if value.startswith("{") and value.endswith("}"):
-                inner: Dict[str, Any] = {}
-                for part in value[1:-1].split(","):
-                    if ":" in part:
-                        ik, _, iv = part.partition(":")
-                        inner[ik.strip()] = _coerce(iv.strip())
-                result[current_key][key] = inner
-            else:
-                result[current_key][key] = _coerce(value)
-    return result
+                parent.append(_parse_value(item) if item else None)
+            i += 1
+            continue
+
+        key, sep, value = content.partition(":")
+        if not sep:
+            i += 1
+            continue
+        key, value = key.strip(), value.strip()
+        if not isinstance(parent, dict):
+            i += 1
+            continue
+
+        if value in (">", "|", ">-", "|-", ">+", "|+"):
+            block, i = _collect_block(lines, i + 1, indent, value)
+            parent[key] = block
+            continue
+
+        if value == "":
+            nxt = lines[i + 1] if i + 1 < len(lines) else ""
+            nxt_indent = len(nxt) - len(nxt.lstrip()) if nxt else -1
+            is_seq = nxt.strip().startswith("-") and nxt_indent > indent
+            child: Any = [] if is_seq else {}
+            parent[key] = child
+            stack.append((indent, child))
+        else:
+            parent[key] = _parse_value(value)
+        i += 1
+    return root
 
 
 def _coerce(value: str) -> Any:
-    value = value.strip().strip("'\"")
+    value = value.strip()
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+        try:
+            import ast
+            return ast.literal_eval(value)
+        except Exception:  # pragma: no cover - odd quoting
+            return value[1:-1]
+    if not value:
+        return value
     if value.lower() in ("true", "false"):
         return value.lower() == "true"
+    if value.lower() in ("null", "~"):
+        return None
     try:
         return int(value)
     except ValueError:
