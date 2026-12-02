@@ -3,9 +3,30 @@
 A production harness for building, evaluating and operating autonomous AI agents.
 Zero dependencies — stdlib only. Model-agnostic (any OpenAI-compatible endpoint).
 
+## Install
+
+**Linux / macOS / WSL**
 ```bash
 curl -fsSL https://smerkil-technologies.vercel.app/install.sh | bash
+```
 
+**Windows (PowerShell)**
+```powershell
+irm https://smerkil-technologies.vercel.app/install.ps1 | iex
+```
+
+> In `cmd.exe` there is no `bash` of its own — `curl ... | bash` there runs your
+> WSL/Git-Bash Linux, and the result lives inside that Linux, not in Windows.
+> Use PowerShell for a native Windows install.
+
+**Any platform, manual**
+```bash
+pip install --user https://smerkil-technologies.vercel.app/smerkil-0.11.1.tar.gz
+# or isolated:  uv tool install <tarball>   /   pipx install <tarball>
+```
+Requires Python 3.10+. The installers verify the tarball's sha256 first.
+
+```bash
 # first run: pick a provider, paste your key, any base URL you like.
 # the wizard probes the endpoint and sends one live message before it says "ok"
 smerkil init
