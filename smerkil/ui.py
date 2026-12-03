@@ -124,6 +124,20 @@ class Theme:
     def rgb(self, hexcolor: str, t: str) -> str:
         return self._wrap(self._code(hexcolor), t)
 
+    def _code_bg(self, hexcolor: str) -> str:
+        cached = getattr(self, "_bg_cache", {})
+        if hexcolor in cached:
+            return cached[hexcolor]
+        r, g, b = (int(hexcolor[i:i + 2], 16) for i in (1, 3, 5))
+        code = (f"48;2;{r};{g};{b}" if self.truecolor
+                else f"48;5;{self._nearest256(r, g, b)}")
+        cached[hexcolor] = code
+        self._bg_cache = cached
+        return code
+
+    def rgb_bg(self, hexcolor: str, t: str) -> str:
+        return self._wrap(self._code_bg(hexcolor), t)
+
     def accent(self, t: str) -> str:
         return self.rgb(self.PALETTE["accent"], t)     # #22C55E
 
@@ -192,17 +206,44 @@ class Theme:
 # ---------------- mascot ----------------
 # Smerk: the chips packet. Born from a misheard lyric ("Ernest merkil" ->
 # "чипсы смеркил"), so the mascot is a bag of chips with a permanent smirk.
-MASCOT = [
-    "   ▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄   ",
-    " ▐▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▌ ",
-    " ╭─────────────────╮ ",
-    " │ ◠             ◠ │ ",
-    " │        ‿        │ ",
-    " │      smerk      │ ",
-    " ╰─────────────────╯ ",
-    " ▐▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▌ ",
-    "   ▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀   ",
-]
+# Same 22x24 sprite as the site icon; the terminal draws it with half blocks,
+# so one cell = two pixels and the aspect ratio stays square.
+MASCOT_PIXELS = (
+    "..AAAAAAAAAAAAAAAAAA..",
+    "..A.A.A.A.A.A.A.A.A...",
+    ".AAAAAAAAAAAAAAAAAAAA.",
+    ".AAAAAAAAAAAAAAAAAAAA.",
+    ".ACBBBBBBBBBBBBBBBBBA.",
+    ".ACBBBBBBBBBBBBBBBBBA.",
+    ".ACBBBBBBBBBBBBBBBBBA.",
+    ".ACBBWWWWBBBBWWWWBBBA.",
+    ".ACBBWWWWBBBBWWWWBBBA.",
+    ".ACBBWDDWBBBBWDDWBBBA.",
+    ".ACBBWDDWBBBBWDDWBBBA.",
+    ".ACBBWWWWBBBBWWWWBBBA.",
+    ".ACBBBBBBBBBBBBBBBBBA.",
+    ".ACBBBBBBBBBBBBBDBBBA.",
+    ".ACBBBBDDDDDDDDDDBBBA.",
+    ".ACBBBBBBBBBBBBBBBBBA.",
+    ".ACBBBBBBBBBBBBBBBBBA.",
+    ".ACBBBBBBBBBBBBBBBBBA.",
+    ".ACBBBBBBBBBBBBBBBBBA.",
+    ".ACBBBBBBBBBBBBBBBBBA.",
+    ".AAAAAAAAAAAAAAAAAAAA.",
+    ".AAAAAAAAAAAAAAAAAAAA.",
+    "..A.A.A.A.A.A.A.A.A...",
+    "..AAAAAAAAAAAAAAAAAA..",
+)
+MASCOT_COLORS = {
+    ".": None,          # transparent
+    "A": "#0F3D22",     # outline / crimped seal
+    "B": "#22C55E",     # brand green
+    "C": "#4ADE80",     # highlight down the left edge
+    "D": "#062A17",     # eyes, pupils, smirk
+    "W": "#EAF7EF",     # eye whites
+}
+MASCOT_W = len(MASCOT_PIXELS[0])
+MASCOT_H = len(MASCOT_PIXELS)
 MASCOT_FACE = "(¬‿¬)"  # one-line version for the chat header
 
 # ---------------- console ----------------
@@ -392,17 +433,53 @@ class Console:
         rows.extend(meta)
         self.box("", self._with_mascot(rows))
 
+    def _mascot_rows(self) -> List[str]:
+        """Half-block render of the sprite: two pixel rows per text row, so the
+        art keeps its square look. Returns [] when colour/unicode is off."""
+        t = self.theme
+        if not t.unicode or not t.enabled:
+            return []
+        grid = MASCOT_PIXELS
+        cols = [x for y in range(MASCOT_H) for x in range(MASCOT_W)
+                if grid[y][x] != "."]
+        rows_idx = [y for y in range(MASCOT_H) for x in range(MASCOT_W)
+                    if grid[y][x] != "."]
+        x0, x1 = min(cols), max(cols)
+        y0, y1 = min(rows_idx), max(rows_idx)
+        out: List[str] = []
+        for y in range(y0, y1 + 1, 2):
+            cells = []
+            for x in range(x0, x1 + 1):
+                top = MASCOT_COLORS[grid[y][x]]
+                bot = MASCOT_COLORS[grid[y + 1][x]] if y + 1 <= y1 else None
+                if top is None and bot is None:
+                    cells.append(" ")
+                elif top is None:
+                    cells.append(t.rgb(bot, "▄"))  # type: ignore[arg-type]
+                elif bot is None:
+                    cells.append(t.rgb(top, "▀"))
+                elif top == bot:
+                    cells.append(t.rgb(top, "█"))
+                else:
+                    cells.append(t.rgb(top, t.rgb_bg(bot, "▀")))
+            out.append("".join(cells))
+        return out
+
     def _with_mascot(self, rows: Sequence[str]) -> List[str]:
         """Put Smerk to the right of the banner text when the terminal is wide
         enough; otherwise leave the rows alone (no half-drawn mascot)."""
         t = self.theme
-        if not t.unicode or t.width < 92 or len(rows) < len(MASCOT) + 2:
+        art = self._mascot_rows()
+        if len(rows) < len(art) or not art:
             return list(rows)
         pad = max(self.visible_len(r) for r in rows)
-        art = [t.gradient(line, "#4ADE80", "#16A34A") for line in MASCOT]
+        art_w = self.visible_len(art[0])
+        if t.width < pad + art_w + 9:       # 3 cols gap, 6 cols of box chrome
+            return list(rows)
+        offset = max(0, (len(rows) - len(art)) // 2)
         out: List[str] = []
         for i, row in enumerate(rows):
-            j = i - 1
+            j = i - offset
             if 0 <= j < len(art):
                 gap = pad - self.visible_len(row) + 3
                 out.append(row + " " * gap + art[j])
