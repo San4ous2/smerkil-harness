@@ -700,7 +700,8 @@ class Console:
 
     # ---- framed prompt (Claude-Code style) ----
     def input_box(self, hint: str = "", title: str = "smerkil",
-                  history: Optional[List[str]] = None) -> str:
+                  history: Optional[List[str]] = None,
+                  completer: Optional[Callable[[str], Optional[str]]] = None) -> str:
         """Read one line inside a rounded frame.
 
         Draws `╭─ smerkil ──╮ │ › text │ ╰──╯` and redraws on every keystroke, so
@@ -827,6 +828,16 @@ class Console:
                     break
                 if ch == "\x03":
                     raise KeyboardInterrupt
+                if ch == "\t":
+                    if completer is not None:
+                        try:
+                            proposal = completer("".join(buf))
+                        except Exception:
+                            proposal = None
+                        if proposal and proposal != "".join(buf):
+                            buf = list(proposal)
+                            redraw()
+                    continue
                 if ch == "\x04":
                     if not buf:
                         raise EOFError
@@ -888,6 +899,45 @@ class Console:
         if note:
             body += t.faint("  " + note)
         self.line(self.clip(t.accent(t.glyph("pill")) + " " + body, t.width - 1))
+
+    def notify(self, message: str) -> None:
+        """Let the terminal raise its hand (OSC 9) when a long turn lands."""
+        if not self.theme.enabled or os.environ.get("SMERKIL_NOTIFY", "1") == "0":
+            return
+        try:
+            self.write(f"\033]9;{message}\007")
+        except Exception:
+            pass
+
+    def diff(self, patch_text: str, indent: str = "    ",
+             max_lines: int = 26) -> None:
+        """Paint a unified diff: green adds, red removes, dim context."""
+        t = self.theme
+        lines = [l for l in patch_text.splitlines()
+                 if not l.startswith(("+++", "---"))]
+        if not t.enabled:
+            for line in lines[:max_lines]:
+                self.line(indent + line)
+            if len(lines) > max_lines:
+                self.line(indent + f"... {len(lines) - max_lines} more line(s)")
+            return
+        shown, hidden = lines[:max_lines], len(lines) - max_lines
+        added = t.rgb("#4ADE80", "+")
+        removed = t.rgb("#F87171", "-")
+        for line in shown:
+            if line.startswith("@@"):
+                self.line(indent + t.faint(self.clip(line, t.width - len(indent))))
+            elif line.startswith("+"):
+                self.line(indent + added + t.rgb("#4ADE80",
+                                                 self.clip(line[1:], t.width - len(indent) - 1)))
+            elif line.startswith("-"):
+                self.line(indent + removed + t.rgb("#F87171",
+                                                   self.clip(line[1:], t.width - len(indent) - 1)))
+            else:
+                body = line[1:] if line.startswith(" ") else line
+                self.line(indent + " " + t.muted(self.clip(body, t.width - len(indent) - 1)))
+        if hidden > 0:
+            self.line(indent + t.faint(f"… {hidden} more line(s)"))
 
     def tool_end(self, name: str, ok: bool, summary: str = "", ms: float = 0.0) -> None:
         """`  ⎿  summary` — the branch under the call, dimmed."""
@@ -1046,6 +1096,7 @@ class StreamView:
         self.indent = indent
         self.pending = ""
         self.in_code = False
+        self.code_lang = ""
         self.col = 0
         self.wrote_anything = False
 
@@ -1083,6 +1134,7 @@ class StreamView:
             self.in_code = not self.in_code
             if self.in_code:
                 lang = stripped[3:].strip()
+                self.code_lang = lang
                 c.line(self.indent + t.faint(t.glyph("tl") + t.glyph("h") * 2 +
                                             (f" {lang} " if lang else "")))
             else:
@@ -1090,8 +1142,10 @@ class StreamView:
             self.wrote_anything = True
             return
         if self.in_code:
+            from .highlight import paint
             for chunk in self._wrap(raw_line, self._width()):
-                c.line(self.indent + t.faint(t.glyph("v") + " ") + t.text(chunk))
+                c.line(self.indent + t.faint(t.glyph("v") + " ")
+                       + paint(chunk, self.code_lang, t))
             self.wrote_anything = True
             return
         for chunk in self._wrap(raw_line, self._width()):

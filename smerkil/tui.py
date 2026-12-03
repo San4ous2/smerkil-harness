@@ -19,6 +19,7 @@ from .agent import Agent, AgentRunError
 from .budget import Budget
 from .config import AgentConfig
 from .providers import detect_provider, load_credentials, mask_key
+from . import diffs, history as history_store
 from .ui import (Console, ProgressLine, StreamView, brief_path, summarize_args,
                  summarize_result)
 
@@ -171,9 +172,14 @@ class ChatSession:
         elif kind == "tool_end":
             self._stop_spinner()
             ok = bool(payload.get("ok", True))
+            result = str(payload.get("result", ""))
+            clean, token = diffs.strip_token(result)
             c.tool_end(payload.get("name", "?"), ok,
-                       summarize_result(payload.get("result", ""), ok),
-                       ms=0.0 if ok else 0.0)
+                       summarize_result(clean, ok), ms=0.0 if ok else 0.0)
+            if token:
+                patch_text = diffs.fetch(token)
+                if patch_text:
+                    c.diff(patch_text)
             if self.verbose:
                 for line in str(payload.get("result", "")).splitlines()[:12]:
                     c.line("      " + t.faint(line[:c.theme.width - 8]))
@@ -185,6 +191,20 @@ class ChatSession:
             if self._stream is not None:
                 self._stream.flush()
                 self._stream = None
+
+    def _heal_history(self) -> None:
+        """Drop a half-finished tool round so the next request stays valid.
+
+        Interrupting mid-turn can leave an assistant message that announces
+        tool calls whose results never arrived; providers reject that shape.
+        """
+        while self.history:
+            last = self.history[-1]
+            role = last.get("role")
+            if role == "tool" or (role == "assistant" and last.get("tool_calls")):
+                self.history.pop()
+            else:
+                break
 
     # ---------------- one turn ----------------
     def submit(self, message: str) -> None:
@@ -198,6 +218,17 @@ class ChatSession:
             with muted_echo():
                 result = agent.run(message, max_turns=self.max_turns,
                                    history=self.history)
+        except KeyboardInterrupt:
+            # ctrl-c ends the turn, not the session
+            self._stop_spinner()
+            if self._stream is not None:
+                self._stream.flush()
+                self._stream = None
+            self._heal_history()
+            self.console.line()
+            self.console.hint(f"  {t.muted('interrupted')} — nothing after this ran. "
+                              f"{t.faint('ask again, or /exit to leave')}")
+            return
         except AgentRunError as e:
             self._stop_spinner()
             self.console.error(f"model call failed: {e}")
@@ -213,10 +244,6 @@ class ChatSession:
             if self.history and self.history[-1].get("role") == "user":
                 self.history.pop()  # keep the transcript usable
             return
-        except KeyboardInterrupt:
-            self._stop_spinner()
-            self.console.hint("\n  interrupted")
-            return
         finally:
             self._stop_spinner()
         elapsed = time.time() - started
@@ -228,6 +255,8 @@ class ChatSession:
             self._stream.flush()
             self._stream = None
         self.console.line()
+        if elapsed >= 8:
+            self.console.notify(f"smerkil · answered in {elapsed:.0f}s")
         usage = self.last_usage
         sb = getattr(agent, "session_budget", None)
         self.console.status(
@@ -353,10 +382,39 @@ class ChatSession:
     def hint_line(self, text: str) -> None:
         self.console.hint("  " + text)
 
+    # ---------------- tab completion ----------------
+    def _complete(self, text: str) -> Optional[str]:
+        """Tab: finish /commands, then file names in the working directory."""
+        stripped = text.lstrip()
+        lead = text[:len(text) - len(stripped)]
+        if stripped.startswith("/") and " " not in stripped:
+            names = [name.split(" ")[0] for name, _ in COMMANDS]
+            matches = [n for n in names if n.startswith(stripped)]
+            if len(matches) == 1:
+                return lead + matches[0] + " "
+            return lead + _common_prefix(matches) if len(matches) > 1 and \
+                len(_common_prefix(matches)) > len(stripped) else None
+        head, sep, word = text.rpartition(" ")
+        root = Path.cwd()
+        try:
+            entries = sorted(p.name + ("/" if p.is_dir() else "")
+                             for p in root.iterdir())
+        except OSError:
+            return None
+        matches = [e for e in entries if e.startswith(word)]
+        if not matches:
+            return None
+        if len(matches) == 1:
+            return head + sep + matches[0]
+        common = _common_prefix(matches)
+        if len(common) > len(word):
+            return head + sep + common
+        return None
+
     # ---------------- main loop ----------------
     def run(self) -> int:
         t = self.console.theme
-        history: List[str] = []
+        history: List[str] = history_store.load()
         hint = (f"{t.accent('/help')} {t.muted('commands')}   "
                 f"{t.muted('/exit')} {t.muted('to leave')}   "
                 f"{t.muted('↑↓')} {t.muted('history')}")
@@ -365,7 +423,7 @@ class ChatSession:
                 try:
                     raw = self.console.input_box(
                         hint=hint, title=f"smerkil · {self.cfg.model}",
-                        history=history).rstrip()
+                        history=history, completer=self._complete).rstrip()
                 except EOFError:
                     self.console.line()
                     break
@@ -377,6 +435,7 @@ class ChatSession:
                     continue
                 if text not in history:
                     history.append(text)
+                history_store.append(text)
                 if text.startswith("/"):
                     if not self.handle_command(text):
                         break
@@ -385,6 +444,20 @@ class ChatSession:
         finally:
             self.close()
         return 0
+
+
+def _common_prefix(items: List[str]) -> str:
+    if not items:
+        return ""
+    prefix = items[0]
+    for item in items[1:]:
+        i = 0
+        while i < len(prefix) and i < len(item) and prefix[i] == item[i]:
+            i += 1
+        prefix = prefix[:i]
+        if not prefix:
+            return ""
+    return prefix
 
 
 def _version() -> str:

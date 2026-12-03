@@ -127,8 +127,13 @@ back in full.
 endpoint/model/workspace, streamed answers, a rail for every tool call
 (`⚙ name key=value` → `✓` or `✗ error`), a live status line after each turn
 (model · tokens in/out · dollars · elapsed), and a spinner while the model is
-thinking. Colour and box-drawing appear only on a TTY: pipe the output or pass
-`--plain` and you get one flat header line plus plain text, no escapes.
+thinking. File edits come back as a painted diff right under the tool call
+(green additions, red removals, two lines of context) instead of just "wrote N
+chars", fenced code is syntax-coloured for python/js/go/rust/shell/json out of
+the box, and a turn that runs longer than 8 seconds raises an OSC 9 notification
+so you can look away without missing the answer. Colour and box-drawing appear
+only on a TTY: pipe the output or pass `--plain` and you get one flat header
+line plus plain text, no escapes.
 
 ```
 smerkil                 # chat UI on the default agent
@@ -138,7 +143,9 @@ smerkil --plain         # monochrome, no box drawing
 smerkil --base-url https://api.groq.com/openai/v1 --model llama-3.3-70b-versatile
 ```
 
-Inside the UI:
+Inside the UI, `Tab` finishes `/commands` and file names, `↑`/`↓` walk the
+prompt history (kept across runs in `~/.smerkil/history`), and `Ctrl-C` stops the
+turn that is running instead of killing the session. `Ctrl-D` or `/exit` leaves.
 
 | command | what it does |
 |---|---|

@@ -11,6 +11,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
+from . import diffs
 from .planning import Plan, STATUSES
 
 
@@ -77,8 +78,21 @@ class WriteFile(Tool):
     def run(self, path: str = "", content: str = "", **_: Any) -> str:
         p = self.sandbox.resolve(path)
         p.parent.mkdir(parents=True, exist_ok=True)
+        old = ""
+        if p.exists():
+            try:
+                old = p.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                old = ""
         p.write_text(content, encoding="utf-8")
-        return f"wrote {len(content)} chars to {p.name}"
+        line = f"wrote {len(content)} chars to {p.name}"
+        # the patch is handed to the UI out of band (see smerkil/diffs.py):
+        # the model gets the short line, the screen gets the diff
+        patch_text = diffs.unified(old, content, p.name)
+        if patch_text:
+            added, removed = diffs.stats(patch_text)
+            line += f" (+{added} −{removed}) [diff:{diffs.remember(patch_text)}]"
+        return line
 
 
 class ListDir(Tool):
