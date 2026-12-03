@@ -472,6 +472,49 @@ class Console:
         for line in self._box_lines(title, rows, width, footer):
             self.line(line)
 
+    # --- compact header (the everyday one) ---------------------------------
+    MINI_TOP = "▗▄▄▄▄▄▄▄▖"
+    MINI_BOTTOM = "▝▀▀▀▀▀▀▀▘"
+
+    def header(self, version: str, model: str = "", endpoint: str = "",
+               agent: str = "", workspace: str = "") -> None:
+        """Three rows of brand, three rows of facts. No frame, no animation.
+
+        The big `banner` is a first-run poster; this is what a returning user
+        sees, so it has to cost nothing and claim no screen.
+        """
+        t = self.theme
+        second = " · ".join(x for x in (t.accent2(model) if model else "",
+                                        t.muted(agent) if agent else "") if x)
+        if not model and endpoint:
+            second = t.accent2(endpoint)
+        third = t.faint(self._short_path(workspace)) if workspace else ""
+        if not (t.unicode and t.enabled):
+            bits = [f"smerkil {version}"]
+            for label, val in (("model", model), ("agent", agent),
+                               ("endpoint", endpoint), ("workdir", workspace)):
+                if val:
+                    bits.append(f"{label} {val}")
+            self.line(" · ".join(bits))
+            self.line()
+            return
+        face = FACE_FRAMES["open"]
+        art = [t.rgb(EDGE_TOP, self.MINI_TOP),
+               t.rgb(EDGE_SIDE, "▐") + " " + t.accent(face) + " " + t.rgb(EDGE_SIDE, "▌"),
+               t.rgb(EDGE_BOTTOM, self.MINI_BOTTOM)]
+        name = t.bold(t.text("smerkil")) + " " + t.faint(version)
+        text = [name, second, third]
+        for i in range(3):
+            self.line("  " + art[i] + "   " + text[i])
+        self.line()
+
+    @staticmethod
+    def _short_path(path: str) -> str:
+        home = os.path.expanduser("~")
+        if path and home and path.startswith(home):
+            return "~" + path[len(home):]
+        return path
+
     def banner(self, version: str, model: str = "", endpoint: str = "",
                agent: str = "", workspace: str = "", extra: Sequence[str] = ()) -> None:
         t = self.theme
@@ -887,7 +930,7 @@ class Console:
             body += t.faint("(" + args + ")")
         if note:
             body += t.faint("  " + note)
-        self.line(self.clip(t.accent(t.glyph("pill")) + " " + body, t.width - 1))
+        self.line(self.clip("  " + t.accent(t.glyph("pill")) + " " + body, t.width - 1))
 
     def tool_end(self, name: str, ok: bool, summary: str = "", ms: float = 0.0) -> None:
         """`  ⎿  summary` — the branch under the call, dimmed."""

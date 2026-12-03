@@ -122,15 +122,30 @@ class ChatSession:
                  if provider else f"{t.muted('provider')} {t.text('custom endpoint')}",
                  f"{t.muted('api key')}  " + (t.ok(f"{key_env} ✓") if have_key
                                               else t.err(f"{key_env} missing — run: smerkil init"))]
-        self.console.banner(
-            version=_version(),
-            model=self.cfg.model,
-            endpoint=self.cfg.base_url,
-            agent=self.cfg.name,
-            workspace=str(self.agent_dir),
-            extra=extra,
-        )
-        self.console.mascot_intro()
+        from . import state as ui_state
+
+        if ui_state.banner_seen():
+            # returning user: three rows, no frame, nothing to wait for
+            self.console.header(
+                version=_version(),
+                model=self.cfg.model,
+                agent=self.cfg.name,
+                workspace=str(self.agent_dir),
+            )
+        else:
+            self.console.banner(
+                version=_version(),
+                model=self.cfg.model,
+                endpoint=self.cfg.base_url,
+                agent=self.cfg.name,
+                workspace=str(self.agent_dir),
+                extra=extra,
+            )
+            self.console.mascot_intro()
+            # a piped run never actually showed the poster, so keep it for the
+            # first real interactive start
+            if self.console.theme.enabled:
+                ui_state.mark_banner_seen()
         self.console.hint(f"  type a message, or {t.accent('/help')} for commands "
                           f"{t.faint('/exit to leave')}")
         self.console.line()
