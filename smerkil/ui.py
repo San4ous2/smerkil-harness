@@ -245,6 +245,55 @@ MASCOT_COLORS = {
 MASCOT_W = len(MASCOT_PIXELS[0])
 MASCOT_H = len(MASCOT_PIXELS)
 MASCOT_FACE = "(¬‿¬)"  # one-line version for the chat header
+MASCOT_FRAMES = ("open", "blink", "wink", "chomp")
+
+
+def mascot_grid(kind: str = "open") -> List[str]:
+    """The sprite with a different expression, derived from the one master grid
+    so every frame stays pixel-identical everywhere else.
+
+    open  - as drawn
+    blink - both eyes shut (a dark lid line where the whites were)
+    wink  - left eye open, right eye shut
+    chomp - smirk opened up into a crunching mouth
+    """
+    grid = [list(row) for row in MASCOT_PIXELS]
+    if kind == "open" or kind not in MASCOT_FRAMES:
+        return ["".join(row) for row in grid]
+    whites = [(y, x) for y in range(MASCOT_H) for x in range(MASCOT_W)
+              if grid[y][x] == "W"]
+    if not whites:                      # no eyes in this grid: nothing to do
+        return ["".join(row) for row in grid]
+    ey0 = min(y for y, _ in whites)
+    ey1 = max(y for y, _ in whites)
+    ex0 = min(x for _, x in whites)
+    ex1 = max(x for _, x in whites)
+    middle = (ex0 + ex1 + 1) // 2       # seam between the two eyes
+    lid = (ey0 + ey1) // 2              # closed eye sits on the middle row
+
+    dark = [(y, x) for y in range(MASCOT_H) for x in range(MASCOT_W)
+            if grid[y][x] == "D"]
+    mouth = [(y, x) for y, x in dark if y > ey1]
+
+    def shut(lo: int, hi: int) -> None:
+        for y in range(ey0, ey1 + 1):
+            for x in range(lo, hi + 1):
+                if grid[y][x] in "WD":
+                    grid[y][x] = "D" if y == lid else "B"
+
+    if kind == "blink":
+        shut(ex0, ex1)
+    elif kind == "wink":
+        shut(middle, ex1)
+    elif kind == "chomp" and mouth:
+        my0 = max(y for y, _ in mouth)
+        mx0, mx1 = min(x for _, x in mouth), max(x for _, x in mouth)
+        for y in (my0 + 1, my0 + 2):
+            if y < MASCOT_H - 3:
+                for x in range(mx0, mx1 + 1):
+                    if grid[y][x] in "BC":
+                        grid[y][x] = "D"
+    return ["".join(row) for row in grid]
 
 # ---------------- console ----------------
 def brief_error(text: object, limit: int = 100) -> str:
@@ -309,6 +358,9 @@ class Console:
         self.theme = theme or Theme()
         self.stream = stream or sys.stdout
         self._progress_active = False
+        self._banner_rows: List[str] = []      # text rows, no box: animation base
+        self._banner_lines: List[str] = []     # what was actually printed
+        self._mascot_slot: Optional[tuple] = None
 
     # ---- primitives ----
     def write(self, text: str) -> None:
@@ -359,13 +411,8 @@ class Console:
         head = f"{h}{h} {label} "
         self.line(self.theme.faint(head + h * max(0, w - self.visible_len(head))))
 
-    def box(self, title: str, rows: Sequence[str], width: Optional[int] = None,
-            footer: str = "") -> None:
-        """Rounded panel with a title baked into the top border.
-
-        Every line it prints is exactly `total` columns wide, so the frame
-        never wraps in a terminal that is exactly that wide.
-        """
+    def _box_lines(self, title: str, rows: Sequence[str], width: Optional[int] = None,
+                   footer: str = "") -> List[str]:
         total = min(width or self.theme.width, self.theme.width)
         if self.theme.width > 24:
             total = min(total, self.theme.width - 2)  # a little breathing room
@@ -374,20 +421,31 @@ class Console:
         tl, tr, bl, br = (self.theme.glyph(k) for k in ("tl", "tr", "bl", "br"))
         h, v = self.theme.glyph("h"), self.theme.glyph("v")
         label = f" {self.clip(title, inner - 2)} " if title else ""
-        top = (tl + h + self.theme.accent(self.theme.bold(label)) +
-               h * max(0, total - 3 - self.visible_len(label)) + tr)
-        self.line(self.theme.faint(top))
+        lines = [(tl + h + self.theme.accent(self.theme.bold(label)) +
+                  h * max(0, total - 3 - self.visible_len(label)) + tr)]
+        lines[0] = self.theme.faint(lines[0])
         for row in rows:
             row = self.clip(row, inner)
-            self.line(self.theme.faint(v) + "  " + row +
-                      " " * max(0, inner - self.visible_len(row)) + "  " +
-                      self.theme.faint(v))
+            lines.append(self.theme.faint(v) + "  " + row +
+                         " " * max(0, inner - self.visible_len(row)) + "  " +
+                         self.theme.faint(v))
         if footer:
             foot = self.clip(footer, inner)
-            self.line(self.theme.faint(v) + "  " + self.theme.muted(foot) +
-                      " " * max(0, inner - self.visible_len(foot)) + "  " +
-                      self.theme.faint(v))
-        self.line(self.theme.faint(bl + h * max(0, total - 2) + br))
+            lines.append(self.theme.faint(v) + "  " + self.theme.muted(foot) +
+                         " " * max(0, inner - self.visible_len(foot)) + "  " +
+                         self.theme.faint(v))
+        lines.append(self.theme.faint(bl + h * max(0, total - 2) + br))
+        return lines
+
+    def box(self, title: str, rows: Sequence[str], width: Optional[int] = None,
+            footer: str = "") -> None:
+        """Rounded panel with a title baked into the top border.
+
+        Every line it prints is exactly `total` columns wide, so the frame
+        never wraps in a terminal that is exactly that wide.
+        """
+        for line in self._box_lines(title, rows, width, footer):
+            self.line(line)
 
     def banner(self, version: str, model: str = "", endpoint: str = "",
                agent: str = "", workspace: str = "", extra: Sequence[str] = ()) -> None:
@@ -431,15 +489,18 @@ class Console:
         meta.extend(extra)
         rows.append("")
         rows.extend(meta)
-        self.box("", self._with_mascot(rows))
+        self._banner_rows = list(rows)
+        self._banner_lines = self._box_lines("", self._with_mascot(rows))
+        for line in self._banner_lines:
+            self.line(line)
 
-    def _mascot_rows(self) -> List[str]:
+    def _mascot_rows(self, kind: str = "open") -> List[str]:
         """Half-block render of the sprite: two pixel rows per text row, so the
         art keeps its square look. Returns [] when colour/unicode is off."""
         t = self.theme
         if not t.unicode or not t.enabled:
             return []
-        grid = MASCOT_PIXELS
+        grid = mascot_grid(kind)
         cols = [x for y in range(MASCOT_H) for x in range(MASCOT_W)
                 if grid[y][x] != "."]
         rows_idx = [y for y in range(MASCOT_H) for x in range(MASCOT_W)
@@ -465,29 +526,71 @@ class Console:
             out.append("".join(cells))
         return out
 
-    def _with_mascot(self, rows: Sequence[str]) -> List[str]:
-        """Put Smerk to the right of the banner text when the terminal is wide
-        enough; otherwise leave the rows alone (no half-drawn mascot)."""
-        t = self.theme
-        art = self._mascot_rows()
-        if not art:
-            return list(rows)
+    def _compose(self, rows: Sequence[str], art: Sequence[str]) -> List[str]:
+        """Place the sprite to the right of the text rows (shared by the banner
+        and by every animation frame, so they line up pixel for pixel)."""
         out = list(rows)
+        if not art:
+            self._mascot_slot = None
+            return out
         pad = max(self.visible_len(r) for r in out)
         art_w = self.visible_len(art[0])
-        if t.width < pad + art_w + 9:       # 3 cols gap, 6 cols of box chrome
+        if self.theme.width < pad + art_w + 9:   # 3 cols gap, 6 cols of chrome
+            self._mascot_slot = None
             return out
+        self._mascot_slot = (pad, 0)
         # the sprite may be taller than the text block: pad with blank rows so
         # the packet is never clipped (a half bag looks broken)
         while len(out) < len(art):
             out.append("")
         offset = (len(out) - len(art)) // 2
+        self._mascot_slot = (pad, offset)
         for i in range(len(out)):
             j = i - offset
             if 0 <= j < len(art):
                 gap = pad - self.visible_len(out[i]) + 3
                 out[i] = out[i] + " " * gap + art[j]
         return out
+
+    def _with_mascot(self, rows: Sequence[str]) -> List[str]:
+        """Put Smerk to the right of the banner text when the terminal is wide
+        enough; otherwise leave the rows alone (no half-drawn mascot)."""
+        return self._compose(rows, self._mascot_rows())
+
+    def mascot_intro(self, delay: float = 0.10, cycles: int = 2) -> None:
+        """Blink, wink and crunch once after the banner is printed, then settle
+        on the open frame. Repaints only the banner block, so scrollback above
+        it stays intact. Silent on pipes and non-unicode terminals."""
+        t = self.theme
+        if not (t.enabled and t.unicode) or not self._banner_rows:
+            return
+        try:
+            if not sys.stdout.isatty():
+                return
+        except (AttributeError, ValueError):
+            return
+        base = self._banner_rows
+        seq = ["blink", "open", "wink", "open", "chomp", "open"] * cycles
+        total = len(self._banner_lines)
+        if not total:
+            return
+        try:
+            if shutil.get_terminal_size().lines < total + 2:
+                return          # a short window would scroll and smear the box
+        except Exception:
+            return
+        try:
+            for kind in seq:
+                lines = self._box_lines("", self._compose(base, self._mascot_rows(kind)))
+                if len(lines) != total:
+                    continue
+                sys.stdout.write(f"\033[{total}A")
+                for line in lines:
+                    sys.stdout.write("\r\033[K" + line + "\n")
+                sys.stdout.flush()
+                time.sleep(delay)
+        except Exception:
+            return
 
     def status(self, model: str, prompt_tokens: int, completion_tokens: int,
                usd: float, elapsed: float, turns: int = 0, tools: int = 0) -> None:
@@ -725,6 +828,7 @@ class ProgressLine:
         "Ruminating", "Synthesizing", "Weaving", "Wrangling", "Whirring",
         "Crunching", "Mulling", "Conjuring", "Finagling", "Puttering",
         "Deliberating", "Distilling", "Forging", "Germinating", "Spinning",
+        "Chewing", "Seasoning", "Rustling the bag", "Snacking", "Sharing the bag",
     )
     SHADES = ("#22C55E", "#4ADE80", "#BBF7D0")   # dim -> mid -> highlight
 

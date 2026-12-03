@@ -130,6 +130,7 @@ class ChatSession:
             workspace=str(self.agent_dir),
             extra=extra,
         )
+        self.console.mascot_intro()
         self.console.hint(f"  type a message, or {t.accent('/help')} for commands "
                           f"{t.faint('/exit to leave')}")
         self.console.line()

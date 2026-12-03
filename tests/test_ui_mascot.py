@@ -120,5 +120,57 @@ class BannerLayout(unittest.TestCase):
         self.assertIn("smerkil 0.12.0", out)
 
 
+class Frames(unittest.TestCase):
+    """The blink/wink/chomp frames must be the same sprite, only the face moves."""
+
+    def test_every_frame_keeps_the_sprite_size(self):
+        from smerkil.ui import MASCOT_FRAMES, mascot_grid
+        base = mascot_grid("open")
+        self.assertEqual(base, list(MASCOT_PIXELS))
+        for kind in MASCOT_FRAMES:
+            grid = mascot_grid(kind)
+            self.assertEqual(len(grid), MASCOT_H, kind)
+            self.assertEqual({len(r) for r in grid}, {MASCOT_W}, kind)
+            # the crimped top and bottom never change
+            self.assertEqual(grid[0], base[0], kind)
+            self.assertEqual(grid[-1], base[-1], kind)
+
+    def test_blink_closes_both_eyes_and_wink_only_one(self):
+        from smerkil.ui import mascot_grid
+        open_w = sum(r.count("W") for r in mascot_grid("open"))
+        blink_w = sum(r.count("W") for r in mascot_grid("blink"))
+        wink_w = sum(r.count("W") for r in mascot_grid("wink"))
+        self.assertEqual(blink_w, 0)
+        self.assertGreater(open_w, wink_w)
+        self.assertGreater(wink_w, blink_w)
+        self.assertNotEqual(mascot_grid("chomp"), mascot_grid("open"))
+
+    def test_frames_render_at_the_same_width(self):
+        console, _ = make_console(100)
+        widths = {len(plain(r)) for kind in ("open", "blink", "wink", "chomp")
+                  for r in console._mascot_rows(kind)}
+        self.assertEqual(len(widths), 1, sorted(widths))
+
+    def test_intro_is_silent_on_a_pipe(self):
+        console, stream = make_console(100)
+        console.banner("0.12.0", model="m", agent="a")
+        before = stream.getvalue()
+        console.mascot_intro(delay=0, cycles=1)     # StringIO is not a tty
+        self.assertEqual(stream.getvalue(), before)
+
+    def test_intro_leaves_the_banner_exactly_as_printed(self):
+        console, stream = make_console(100)
+        console.banner("0.12.0", model="m", agent="a")
+        printed = plain(stream.getvalue())
+        # replay every frame through the same composer the intro uses
+        base = console._banner_rows
+        for kind in ("blink", "wink", "chomp", "open"):
+            lines = [plain(l) for l in
+                     console._box_lines("", console._compose(base, console._mascot_rows(kind)))]
+            self.assertEqual({len(l) for l in lines}, {len(lines[0])}, kind)
+        final = [plain(l) for l in console._banner_lines]
+        self.assertEqual(final[-1], printed.rstrip("\n").split("\n")[-1])
+
+
 if __name__ == "__main__":
     unittest.main()
