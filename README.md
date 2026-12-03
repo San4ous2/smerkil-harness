@@ -123,11 +123,8 @@ back in full.
 
 ## The terminal UI
 
-`smerkil` with no arguments opens the chat UI: a three-row header with the
-version, active model/agent and workspace — the big pixel poster with the living
-bag shows once, on the first interactive start (`SMERKIL_BANNER=1` to bring it
-back, `SMERKIL_BANNER=0` to suppress it). Then streamed answers, a rail for
-every tool call
+`smerkil` with no arguments opens the chat UI: a banner with the active
+endpoint/model/workspace, streamed answers, a rail for every tool call
 (`⚙ name key=value` → `✓` or `✗ error`), a live status line after each turn
 (model · tokens in/out · dollars · elapsed), and a spinner while the model is
 thinking. Colour and box-drawing appear only on a TTY: pipe the output or pass
