@@ -179,6 +179,14 @@ class Theme:
             out.append(self.rgb(col, ch))
         return "".join(out)
 
+    def mix(self, a: str, b: str, t: float) -> str:
+        """Blend two #RRGGBB colours; `t` 0 = a, 1 = b."""
+        ca = [int(a[i:i + 2], 16) for i in (1, 3, 5)]
+        cb = [int(b[i:i + 2], 16) for i in (1, 3, 5)]
+        t = 0.0 if t < 0 else 1.0 if t > 1 else t
+        return "#%02X%02X%02X" % tuple(round(ca[k] + (cb[k] - ca[k]) * t)
+                                      for k in range(3))
+
     def bold(self, t: str) -> str:
         return self._wrap("1", t)
 
@@ -242,6 +250,14 @@ MASCOT_COLORS = {
     "D": "#062A17",     # eyes, pupils, smirk
     "W": "#EAF7EF",     # eye whites
 }
+# panel edges are lit from the top, so a box reads as a raised card instead of
+# four identical grey lines
+# stay inside the xterm-256 green cube when blending: dark greens below #166534
+# quantise to the grey ramp and the panel turns monochrome on 256-colour terms
+EDGE_TOP = "#2E9E63"
+EDGE_SIDE = "#1B7A42"
+EDGE_BOTTOM = "#166534"
+
 MASCOT_W = len(MASCOT_PIXELS[0])
 MASCOT_H = len(MASCOT_PIXELS)
 MASCOT_FACE = "(¬‿¬)"  # one-line version for the chat header
@@ -428,21 +444,22 @@ class Console:
         inner = total - 6  # "│  " + inner + "  │"
         tl, tr, bl, br = (self.theme.glyph(k) for k in ("tl", "tr", "bl", "br"))
         h, v = self.theme.glyph("h"), self.theme.glyph("v")
+        top_edge, side_edge, bottom_edge = EDGE_TOP, EDGE_SIDE, EDGE_BOTTOM
         label = f" {self.clip(title, inner - 2)} " if title else ""
-        lines = [(tl + h + self.theme.accent(self.theme.bold(label)) +
-                  h * max(0, total - 3 - self.visible_len(label)) + tr)]
-        lines[0] = self.theme.faint(lines[0])
+        head = self.theme.rgb(top_edge, tl + h)
+        tail = self.theme.rgb(top_edge, h * max(0, total - 3 - self.visible_len(label)) + tr)
+        mid = self.theme.accent(self.theme.bold(label)) if label else ""
+        lines = [head + mid + tail]
+        side = self.theme.rgb(side_edge, v)
         for row in rows:
             row = self.clip(row, inner)
-            lines.append(self.theme.faint(v) + "  " + row +
-                         " " * max(0, inner - self.visible_len(row)) + "  " +
-                         self.theme.faint(v))
+            lines.append(side + "  " + row +
+                         " " * max(0, inner - self.visible_len(row)) + "  " + side)
         if footer:
             foot = self.clip(footer, inner)
-            lines.append(self.theme.faint(v) + "  " + self.theme.muted(foot) +
-                         " " * max(0, inner - self.visible_len(foot)) + "  " +
-                         self.theme.faint(v))
-        lines.append(self.theme.faint(bl + h * max(0, total - 2) + br))
+            lines.append(side + "  " + self.theme.muted(foot) +
+                         " " * max(0, inner - self.visible_len(foot)) + "  " + side)
+        lines.append(self.theme.rgb(bottom_edge, bl + h * max(0, total - 2) + br))
         return lines
 
     def box(self, title: str, rows: Sequence[str], width: Optional[int] = None,
@@ -484,7 +501,7 @@ class Console:
                     "  / __| |  \\/  | __| _ \\| |/ /|_ _| |    ",
                     "  \\__ \\ | |\\/| | _||   /| ' <  | || |__  ",
                     "  |___/ |_|  |_|___|_|_\\|_|\\_\\|___|____|"]
-        rows.extend(t.gradient(l, "#4ADE80", "#16A34A") for l in logo)
+        rows.extend(self.logo_rows(logo))
         meta = [f"{t.muted('version')}  {t.text(version)}"]
         if agent:
             meta.append(f"{t.muted('agent')}    {t.text(agent)}")
@@ -501,6 +518,32 @@ class Console:
         self._banner_lines = self._box_lines("", self._with_mascot(rows))
         for line in self._banner_lines:
             self.line(line)
+
+    # the figlet "ANSI Shadow" font draws each letter as a solid face plus an
+    # offset outline; colouring those two families apart is what makes it read
+    # as extruded instead of as one flat green blob
+    LOGO_SHADOW = "╔╗╚╝║═╠╣╦╩╬"
+
+    def logo_rows(self, logo: Sequence[str]) -> List[str]:
+        """Bright faces over a deep-green extrusion, lit from the top."""
+        t = self.theme
+        if not t.enabled:
+            return list(logo)
+        out: List[str] = []
+        n = max(1, len(logo) - 1)
+        for i, line in enumerate(logo):
+            face = t.mix("#8BF7BC", "#22C55E", i / n)
+            shade = t.mix("#1B7A42", "#166534", i / n)
+            line_out = []
+            for ch in line:
+                if ch == " ":
+                    line_out.append(ch)
+                elif ch in self.LOGO_SHADOW:
+                    line_out.append(t.rgb(shade, ch))
+                else:
+                    line_out.append(t.rgb(face, ch))
+            out.append("".join(line_out))
+        return out
 
     def _mascot_rows(self, kind: str = "open") -> List[str]:
         """Half-block render of the sprite: two pixel rows per text row, so the
@@ -711,8 +754,8 @@ class Console:
             label = f" {face} {title} " if (face and title) else (
                 f" {face} " if face else (f" {title} " if title else ""))
             used = self.visible_len(label)
-            lines = [t.faint(t.glyph("tl") + h) + t.accent(label)
-                     + t.faint(h * max(0, width - 3 - used) + t.glyph("tr"))]
+            lines = [t.rgb(EDGE_TOP, t.glyph("tl") + h) + t.accent(label)
+                     + t.rgb(EDGE_TOP, h * max(0, width - 3 - used) + t.glyph("tr"))]
             chunks = wrapped()
             for i, chunk in enumerate(chunks):
                 prefix = arrow + " " if i == 0 else "  "
@@ -722,8 +765,9 @@ class Console:
                 if last and cursor_on:
                     used += 1
                 pad = width - 4 - used
-                lines.append(t.faint(v) + " " + body + " " * max(0, pad) + " " + t.faint(v))
-            lines.append(t.faint(t.glyph("bl") + h * (width - 2) + t.glyph("br")))
+                side = t.rgb(EDGE_SIDE, v)
+                lines.append(side + " " + body + " " * max(0, pad) + " " + side)
+            lines.append(t.rgb(EDGE_BOTTOM, t.glyph("bl") + h * (width - 2) + t.glyph("br")))
             if hint:
                 lines.append("  " + hint)
             return lines
