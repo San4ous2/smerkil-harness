@@ -72,10 +72,17 @@ def _compile(key: str):
         alts.append(rf"(?P<comment>{re.escape(spec['line'])}.*$)")
     names: dict = {}
     for idx, quote in enumerate(sorted(spec["strings"], key=len, reverse=True)):
-        q = re.escape(quote)
         name = f"str{idx}"
         names[name] = quote
-        alts.append(rf"(?P<{name}>{q}[\s\S]*?{q}|{q}[\s\S]*$)")
+        if len(quote) == 1:
+            # escape-aware: a backslash swallows the next character, so
+            # "he said \"hi\"" stays one string instead of ending early
+            body = rf'(?:\\.|[^{re.escape(quote)}\\\n])*'
+            alts.append(rf'(?P<{name}>{re.escape(quote)}{body}{re.escape(quote)}'
+                        rf'|{re.escape(quote)}{body}\\?$)')
+        else:
+            q = re.escape(quote)
+            alts.append(rf"(?P<{name}>{q}[\s\S]*?{q}|{q}[\s\S]*$)")
     words = KEYWORDS.get(key, KEYWORDS["js"])
     kw = "|".join(sorted({w for w in words.split()}, key=len, reverse=True))
     alts.append(r"(?P<number>\b(?:0[xX][0-9a-fA-F]+|\d+(?:\.\d+)?(?:[eE][-+]?\d+)?)\b)")

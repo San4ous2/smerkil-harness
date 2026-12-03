@@ -55,6 +55,30 @@ class MultiLinePython(unittest.TestCase):
         self.assertNotIn("\x1b[38;2;83;101;138m", out)
 
 
+class Escapes(unittest.TestCase):
+    def test_escaped_quote_does_not_end_the_string(self):
+        h = Highlighter("python", themed())
+        out = h.paint('s = "he said \\"hi\\" twice"')
+        self.assertIsNone(h.state)
+        self.assertEqual(plain(out).count('"'), 4)
+        self.assertNotIn(KEYWORD, out)
+
+    def test_single_quoted_apostrophe(self):
+        h = Highlighter("python", themed())
+        h.paint("s = 'it\\'s fine'")
+        self.assertIsNone(h.state)
+
+    def test_trailing_backslash_stays_open(self):
+        h = Highlighter("js", themed())
+        h.paint('const s = "a\\')
+        self.assertEqual(h.state[0], "string")
+
+    def test_escaped_backslash_then_close(self):
+        h = Highlighter("js", themed())
+        h.paint('const p = "C:\\\\"')
+        self.assertIsNone(h.state)
+
+
 class MultiLineCStyle(unittest.TestCase):
     def test_block_comment_spans_lines(self):
         h = Highlighter("js", themed())
