@@ -245,6 +245,9 @@ MASCOT_COLORS = {
 MASCOT_W = len(MASCOT_PIXELS[0])
 MASCOT_H = len(MASCOT_PIXELS)
 MASCOT_FACE = "(¬‿¬)"  # one-line version for the chat header
+FACE_FRAMES = {"open": MASCOT_FACE, "blink": "(-‿-)", "wink": "(¬‿-)",
+               "chomp": "(¬o¬)"}
+FACE_ASCII = {"open": "(-_-)", "blink": "(-_-)", "wink": "(-_-)", "chomp": "(-o-)"}
 MASCOT_FRAMES = ("open", "blink", "wink", "chomp")
 
 
@@ -361,6 +364,11 @@ class Console:
         self._banner_rows: List[str] = []      # text rows, no box: animation base
         self._banner_lines: List[str] = []     # what was actually printed
         self._mascot_slot: Optional[tuple] = None
+        self.blink_every = 26.0        # idle face blink interval, seconds
+        self.first_blink = 14.0        # first blink after the prompt appears
+        self._face = "open"
+        self._next_blink = 0.0
+        self._face_until = 0.0
 
     # ---- primitives ----
     def write(self, text: str) -> None:
@@ -552,6 +560,33 @@ class Console:
                 out[i] = out[i] + " " * gap + art[j]
         return out
 
+    def face_frame(self, kind: str = "open") -> str:
+        """One-line Smerk face; empty when the terminal can't draw glyphs."""
+        t = self.theme
+        if not (t.unicode and t.enabled):
+            return ""
+        return t.ok(FACE_FRAMES.get(kind, MASCOT_FACE))
+
+    def idle_tick(self) -> bool:
+        """Advance the idle face clock. Returns True when the face changed and
+        the caller should repaint. Blinks for ~150 ms every `blink_every` s."""
+        now = time.time()
+        if self._face != "open":
+            if now >= self._face_until:
+                self._face = "open"
+                return True
+            return False
+        if now >= self._next_blink:
+            self._face = "blink"
+            self._face_until = now + 0.16
+            self._next_blink = now + self.blink_every + random.uniform(-4.0, 6.0)
+            return True
+        return False
+
+    def arm_idle_blink(self, first_after: float = 14.0) -> None:
+        self._face = "open"
+        self._next_blink = time.time() + first_after
+
     def _with_mascot(self, rows: Sequence[str]) -> List[str]:
         """Put Smerk to the right of the banner text when the terminal is wide
         enough; otherwise leave the rows alone (no half-drawn mascot)."""
@@ -672,9 +707,12 @@ class Console:
 
         def block(cursor_on: bool = True) -> List[str]:
             h, v = t.glyph("h"), t.glyph("v")
-            label = f" {title} " if title else ""
+            face = self.face_frame(self._face)
+            label = f" {face} {title} " if (face and title) else (
+                f" {face} " if face else (f" {title} " if title else ""))
+            used = self.visible_len(label)
             lines = [t.faint(t.glyph("tl") + h) + t.accent(label)
-                     + t.faint(h * max(0, width - 3 - len(label)) + t.glyph("tr"))]
+                     + t.faint(h * max(0, width - 3 - used) + t.glyph("tr"))]
             chunks = wrapped()
             for i, chunk in enumerate(chunks):
                 prefix = arrow + " " if i == 0 else "  "
@@ -703,11 +741,44 @@ class Console:
 
         fd = sys.stdin.fileno()
         saved = termios.tcgetattr(fd)
+        # Read the raw fd, not sys.stdin: a buffered reader would hide already
+        # received keystrokes from the poll() below and make pastes crawl.
+        import codecs
+        from collections import deque
+
+        decoder = codecs.getincrementaldecoder("utf-8")("replace")
+        pending: "deque[str]" = deque()
+
+        def poll(timeout: float) -> Optional[str]:
+            """Next character, or None when nothing arrived in `timeout` s."""
+            while not pending:
+                try:
+                    import select
+                    if not select.select([fd], [], [], timeout)[0]:
+                        return None
+                except (ImportError, OSError, ValueError):
+                    return sys.stdin.read(1)
+                try:
+                    chunk = os.read(fd, 1024)
+                except OSError:
+                    return None
+                if not chunk:
+                    return ""
+                pending.extend(decoder.decode(chunk))
+            return pending.popleft()
+
         try:
             tty.setcbreak(fd)
+            self.arm_idle_blink(self.first_blink)
             redraw()
             while True:
-                ch = sys.stdin.read(1)
+                ch = poll(0.25)
+                if ch is None:
+                    if self.idle_tick():          # Smerk blinks while you think
+                        redraw()
+                    continue
+                if ch == "":
+                    raise EOFError
                 if ch in ("\r", "\n"):
                     break
                 if ch == "\x03":
@@ -721,15 +792,11 @@ class Console:
                         buf.pop()
                 elif ch == "\x1b":
                     seq = ""
-                    try:
-                        import select
-
-                        while select.select([sys.stdin], [], [], 0.02)[0]:
-                            seq += sys.stdin.read(1)
-                            if len(seq) >= 2:
-                                break
-                    except Exception:
-                        seq = ""
+                    while len(seq) < 2:
+                        nxt = poll(0.02)
+                        if not nxt:
+                            break
+                        seq += nxt
                     if seq == "[A" and keeper:
                         if hist_idx == len(keeper):
                             draft = "".join(buf)
@@ -890,7 +957,9 @@ class ProgressLine:
                 self._verb = random.choice(self.VERBS)
                 self._verb_at = now
             label = self.verb or self._verb
-            frame = t.ok(frames[i % len(frames)])
+            # Smerk chews while the model thinks: one line, three ticks per bite
+            face = self.console.face_frame("chomp" if (i // 3) % 2 else "open")
+            frame = face or t.ok(frames[i % len(frames)])
             body = self._shimmer(label, i * 0.55) if t.unicode else t.muted(label)
             elapsed = now - self._start
             clock = t.faint(f"{elapsed:.1f}s")

@@ -2,9 +2,10 @@
 import io
 import re
 import unittest
+from unittest import mock
 
-from smerkil.ui import (MASCOT_COLORS, MASCOT_FACE, MASCOT_H, MASCOT_PIXELS,
-                        MASCOT_W, Console, Theme)
+from smerkil.ui import (FACE_FRAMES, MASCOT_COLORS, MASCOT_FACE, MASCOT_H,
+                        MASCOT_PIXELS, MASCOT_W, Console, Theme)
 
 ANSI = re.compile(r"\033\[[0-9;]*m")
 
@@ -174,3 +175,58 @@ class Frames(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+class IdleFace(unittest.TestCase):
+    """Smerk lives in the prompt title: he blinks on idle, chews while busy."""
+
+    def test_frames_are_distinct_and_open_is_the_brand_face(self):
+        self.assertEqual(FACE_FRAMES["open"], MASCOT_FACE)
+        self.assertEqual(len(set(FACE_FRAMES.values())), len(FACE_FRAMES))
+        self.assertIn("o", FACE_FRAMES["chomp"])
+        self.assertEqual(len({len(v) for v in FACE_FRAMES.values()}), 1)
+
+    def test_no_face_without_unicode(self):
+        console, _ = make_console(100, unicode=False)
+        self.assertEqual(console.face_frame("open"), "")
+        console, _ = make_console(100, enabled=False)
+        self.assertEqual(console.face_frame("open"), "")
+
+    def test_face_is_coloured(self):
+        console, _ = make_console(100)
+        self.assertIn("\033[", console.face_frame("open"))
+        self.assertEqual(plain(console.face_frame("chomp")), FACE_FRAMES["chomp"])
+
+    def test_idle_tick_blinks_then_reopens(self):
+        console, _ = make_console(100)
+        with mock.patch("smerkil.ui.time.time") as clock:
+            clock.return_value = 1000.0
+            console.arm_idle_blink(first_after=5)
+            clock.return_value = 1003.0
+            self.assertFalse(console.idle_tick())
+            clock.return_value = 1006.0
+            self.assertTrue(console.idle_tick())
+            self.assertEqual(console._face, "blink")
+            clock.return_value = 1006.1          # still inside the 160 ms blink
+            self.assertFalse(console.idle_tick())
+            self.assertEqual(console._face, "blink")
+            clock.return_value = 1006.3
+            self.assertTrue(console.idle_tick())
+            self.assertEqual(console._face, "open")
+
+    def test_blink_schedules_the_next_one_within_the_window(self):
+        console, _ = make_console(100)
+        console.blink_every = 20.0
+        with mock.patch("smerkil.ui.time.time") as clock:
+            clock.return_value = 500.0
+            console.arm_idle_blink(first_after=1)
+            clock.return_value = 501.0
+            console.idle_tick()
+            nxt = console._next_blink
+            self.assertGreaterEqual(nxt, 501.0 + 16.0)
+            self.assertLessEqual(nxt, 501.0 + 26.0)
+
+    def test_prompt_title_carries_the_face(self):
+        console, _ = make_console(100)
+        title = f" {console.face_frame('open')} smerkil \u00b7 m "
+        self.assertEqual(plain(title).strip(), f"{MASCOT_FACE} smerkil \u00b7 m")
+        self.assertEqual(console.visible_len(title), 19)
