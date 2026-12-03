@@ -93,14 +93,15 @@ class BannerLayout(unittest.TestCase):
         sprite = [l for l in raw_banner(100) if "\033[48;" in l]
         self.assertTrue(sprite, "no sprite in the banner")
         col = len(plain(sprite[0][:sprite[0].index("\033[48;")]))
-        self.assertGreater(col, 60)
+        # it sits to the right of the wordmark (41 columns) and the meta text
+        self.assertGreaterEqual(col, 41)
 
     def test_box_still_closes_under_the_mascot(self):
         lines = banner_lines(100)
         self.assertTrue(lines[-1].startswith("╰") or lines[-1].startswith("╭"))
 
     def test_narrow_terminal_gets_no_mascot(self):
-        raw = raw_banner(80)
+        raw = raw_banner(64)
         self.assertFalse([l for l in raw if "\033[48;" in l])
         self.assertEqual(len({len(plain(l)) for l in raw}), 1)
 

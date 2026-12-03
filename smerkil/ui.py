@@ -246,6 +246,32 @@ MASCOT_W = len(MASCOT_PIXELS[0])
 MASCOT_H = len(MASCOT_PIXELS)
 MASCOT_FACE = "(¬‿¬)"  # one-line version for the chat header
 
+# 5x7 pixel font for the wordmark: solid strokes, no shadow glyphs, so the
+# letters read as one shape instead of a scattering of blocks (figlet's
+# "ANSI Shadow" looked broken at this size). Padded to 8 rows so the art
+# divides into whole half-block cells.
+WORDMARK_FONT = {
+    "S": (".####", "#....", "#....", ".###.", "....#", "....#", "####."),
+    "M": ("#...#", "##.##", "#.#.#", "#...#", "#...#", "#...#", "#...#"),
+    "E": ("#####", "#....", "#....", "####.", "#....", "#....", "#####"),
+    "R": ("####.", "#...#", "#...#", "####.", "#..#.", "#...#", "#...#"),
+    "K": ("#...#", "#..#.", "#.#..", "##...", "#.#..", "#..#.", "#...#"),
+    "I": ("#####", "..#..", "..#..", "..#..", "..#..", "..#..", "#####"),
+    "L": ("#....", "#....", "#....", "#....", "#....", "#....", "#####"),
+    "0": (".###.", "#...#", "#..##", "#.#.#", "##..#", "#...#", ".###."),
+    "1": ("..#..", ".##..", "..#..", "..#..", "..#..", "..#..", ".###."),
+    "2": (".###.", "#...#", "....#", "...#.", "..#..", ".#...", "#####"),
+    "3": ("####.", "....#", "....#", ".###.", "....#", "....#", "####."),
+    "4": ("...#.", "..##.", ".#.#.", "#..#.", "#####", "...#.", "...#."),
+    "5": ("#####", "#....", "####.", "....#", "....#", "#...#", ".###."),
+    "6": ("..##.", ".#...", "#....", "####.", "#...#", "#...#", ".###."),
+    "7": ("#####", "....#", "...#.", "..#..", ".#...", ".#...", ".#..."),
+    "8": (".###.", "#...#", "#...#", ".###.", "#...#", "#...#", ".###."),
+    "9": (".###.", "#...#", "#...#", ".####", "....#", "...#.", ".##.."),
+    ".": (".....", ".....", ".....", ".....", ".....", ".##..", ".##.."),
+    " ": (".....", ".....", ".....", ".....", ".....", ".....", "....."),
+}
+
 # ---------------- console ----------------
 def brief_error(text: object, limit: int = 100) -> str:
     """Turn `LLM unreachable after 4 attempts: HTTP 404: [{"error": {"code":
@@ -389,6 +415,33 @@ class Console:
                       self.theme.faint(v))
         self.line(self.theme.faint(bl + h * max(0, total - 2) + br))
 
+    def wordmark(self, text: str = "SMERKIL", start: str = "#4ADE80",
+                 end: str = "#16A34A") -> List[str]:
+        """Draw text with the built-in 5x7 pixel font, two pixel rows per cell,
+        so the letters stay solid and square instead of breaking into blocks."""
+        glyphs = [WORDMARK_FONT.get(ch, WORDMARK_FONT[" "]) for ch in text]
+        rows: List[str] = []
+        for y in range(0, 7, 2):
+            cells: List[str] = []
+            for gi, glyph in enumerate(glyphs):
+                if gi:
+                    cells.append(" ")  # one pixel between letters
+                top = glyph[y]
+                bottom = glyph[y + 1] if y + 1 < len(glyph) else "....."
+                for i, ch in enumerate(top):
+                    up = ch == "#"
+                    down = bottom[i] == "#"
+                    if up and down:
+                        cells.append("█")
+                    elif up:
+                        cells.append("▀")
+                    elif down:
+                        cells.append("▄")
+                    else:
+                        cells.append(" ")
+            rows.append(self.theme.gradient("".join(cells), start, end))
+        return rows
+
     def banner(self, version: str, model: str = "", endpoint: str = "",
                agent: str = "", workspace: str = "", extra: Sequence[str] = ()) -> None:
         t = self.theme
@@ -407,18 +460,7 @@ class Console:
             self.line()
             return
         rows: List[str] = []
-        logo = ["  ███████╗███╗   ███╗███████╗██████╗ ██╗  ██╗██╗██╗     ",
-                "  ██╔════╝████╗ ████║██╔════╝██╔══██╗██║ ██╔╝██║██║     ",
-                "  ███████╗██╔████╔██║█████╗  ██████╔╝█████╔╝ ██║██║     ",
-                "  ╚════██║██║╚██╔╝██║██╔══╝  ██╔══██╗██╔═██╗ ██║██║     ",
-                "  ███████║██║ ╚═╝ ██║███████╗██║  ██║██║  ██╗██║███████╗",
-                "  ╚══════╝╚═╝     ╚═╝╚══════╝╚═╝  ╚═╝╚═╝  ╚═╝╚═╝╚══════╝"]
-        if not t.unicode:
-            logo = ["   ____  __  __ ___ ___  _  __ ___ _     ",
-                    "  / __| |  \\/  | __| _ \\| |/ /|_ _| |    ",
-                    "  \\__ \\ | |\\/| | _||   /| ' <  | || |__  ",
-                    "  |___/ |_|  |_|___|_|_\\|_|\\_\\|___|____|"]
-        rows.extend(t.gradient(l, "#4ADE80", "#16A34A") for l in logo)
+        rows.extend(self.wordmark("SMERKIL"))
         meta = [f"{t.muted('version')}  {t.text(version)}"]
         if agent:
             meta.append(f"{t.muted('agent')}    {t.text(agent)}")
@@ -470,21 +512,23 @@ class Console:
         enough; otherwise leave the rows alone (no half-drawn mascot)."""
         t = self.theme
         art = self._mascot_rows()
-        if len(rows) < len(art) or not art:
+        if not art:
             return list(rows)
-        pad = max(self.visible_len(r) for r in rows)
+        out = list(rows)
+        pad = max(self.visible_len(r) for r in out)
         art_w = self.visible_len(art[0])
         if t.width < pad + art_w + 9:       # 3 cols gap, 6 cols of box chrome
-            return list(rows)
-        offset = max(0, (len(rows) - len(art)) // 2)
-        out: List[str] = []
-        for i, row in enumerate(rows):
+            return out
+        # the sprite is taller than the text block: pad with blank rows so the
+        # packet is never clipped (a half bag looks broken)
+        while len(out) < len(art):
+            out.append("")
+        offset = (len(out) - len(art)) // 2
+        for i in range(len(out)):
             j = i - offset
             if 0 <= j < len(art):
-                gap = pad - self.visible_len(row) + 3
-                out.append(row + " " * gap + art[j])
-            else:
-                out.append(row)
+                gap = pad - self.visible_len(out[i]) + 3
+                out[i] = out[i] + " " * gap + art[j]
         return out
 
     def status(self, model: str, prompt_tokens: int, completion_tokens: int,
