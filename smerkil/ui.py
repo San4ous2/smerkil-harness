@@ -1097,6 +1097,7 @@ class StreamView:
         self.pending = ""
         self.in_code = False
         self.code_lang = ""
+        self.highlighter = None
         self.col = 0
         self.wrote_anything = False
 
@@ -1135,17 +1136,20 @@ class StreamView:
             if self.in_code:
                 lang = stripped[3:].strip()
                 self.code_lang = lang
+                from .highlight import Highlighter
+                self.highlighter = Highlighter(lang, t)
                 c.line(self.indent + t.faint(t.glyph("tl") + t.glyph("h") * 2 +
                                             (f" {lang} " if lang else "")))
             else:
                 c.line(self.indent + t.faint(t.glyph("bl") + t.glyph("h") * 2))
+                self.highlighter = None
             self.wrote_anything = True
             return
         if self.in_code:
-            from .highlight import paint
             for chunk in self._wrap(raw_line, self._width()):
-                c.line(self.indent + t.faint(t.glyph("v") + " ")
-                       + paint(chunk, self.code_lang, t))
+                body = (self.highlighter.paint(chunk)
+                        if self.highlighter is not None else chunk)
+                c.line(self.indent + t.faint(t.glyph("v") + " ") + body)
             self.wrote_anything = True
             return
         for chunk in self._wrap(raw_line, self._width()):
