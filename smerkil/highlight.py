@@ -168,3 +168,114 @@ class Highlighter:
 def paint(line: str, lang: str, theme) -> str:
     """Colour one line with no memory of the previous one."""
     return Highlighter(lang, theme).paint(line)
+
+
+# ---------------------------------------------------------------------------
+# optional exact mode: if Pygments is installed, use a real lexer instead of
+# the regex above. The package stays dependency-free; `smerkil[color]` pulls it
+# in for people who care about the last 2% of cases.
+# ---------------------------------------------------------------------------
+PYGMENTS_NAMES = {
+    "python": "python", "js": "javascript", "go": "go", "rust": "rust",
+    "sh": "bash", "json": "json", "sql": "sql",
+}
+PALETTE_ATTRS = ("rgb", "faint")
+
+
+def _pygments_lexer(lang: str):
+    try:
+        from pygments.lexers import get_lexer_by_name
+    except Exception:
+        return None
+    key = ALIASES.get(lang.lower(), lang.lower())
+    name = PYGMENTS_NAMES.get(key)
+    if name is None:
+        return None
+    try:
+        return get_lexer_by_name(name, stripnl=False, ensurenl=False)
+    except Exception:
+        return None
+
+
+class PygmentsHighlighter:
+    """Same interface as :class:`Highlighter`, exact tokenisation.
+
+    Pygments has no incremental API, so each line is coloured by lexing a
+    rolling window of the block so far and keeping the tokens of the last line.
+    A window of 40 lines keeps it fast and still carries most multi-line
+    constructs (a longer docstring still colours, just by its own quotes).
+    """
+
+    WINDOW = 40
+
+    def __init__(self, lang: str = "", theme=None, lexer=None):
+        self.lexer = lexer if lexer is not None else _pygments_lexer(lang)
+        self.theme = theme
+        self.buffer: List[str] = []
+
+    @property
+    def _on(self) -> bool:
+        return self.theme is not None and bool(getattr(self.theme, "enabled", False))
+
+    def _style(self, token_type) -> str:
+        from pygments.token import Comment, Keyword, Name, Number, String
+
+        if token_type in Comment:
+            return "faint"
+        if token_type in String:
+            return STRING_COLOUR
+        if token_type in Number:
+            return NUMBER_COLOUR
+        if token_type in Keyword:
+            return KEYWORD_COLOUR
+        if token_type in Name.Builtin or token_type in Name.Function:
+            return "#C4B5FD"
+        return ""
+
+    def _colour(self, value: str, token_type) -> str:
+        style = self._style(token_type)
+        theme = self.theme
+        if theme is None or not style:
+            return value
+        if style == "faint":
+            return theme.faint(value)
+        return theme.rgb(style, value)
+
+    def paint(self, text: str) -> str:
+        if not self._on or not text.strip() or self.lexer is None:
+            return text
+        self.buffer.append(text)
+        del self.buffer[:-self.WINDOW]
+        whole = "\n".join(self.buffer)
+        start = len(whole) - len(text)
+        out: List[str] = []
+        cursor = start
+        for pos, token_type, value in self.lexer.get_tokens_unprocessed(whole):
+            end = pos + len(value)
+            if end <= cursor:
+                continue
+            clip = max(0, cursor - pos)
+            body = value[clip:]
+            newline = body.find("\n")
+            if newline != -1:
+                body = body[:newline]
+            if body:
+                out.append(self._colour(body, token_type))
+                cursor += len(body)
+            if newline != -1:
+                break
+        if cursor < len(whole):
+            out.append(whole[cursor:])
+        return "".join(out)
+
+
+def make_highlighter(lang: str = "", theme=None):
+    """Pygments when it is installed and allowed, the regex engine otherwise."""
+    import os
+
+    simple = os.environ.get("SMERKIL_HIGHLIGHT", "").lower() in ("simple", "regex", "0")
+    if not simple:
+        highlighter = PygmentsHighlighter(lang, theme)
+        if highlighter.lexer is not None:
+            return highlighter
+    return Highlighter(lang, theme)

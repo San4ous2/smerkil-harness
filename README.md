@@ -130,7 +130,9 @@ endpoint/model/workspace, streamed answers, a rail for every tool call
 thinking. File edits come back as a painted diff right under the tool call
 (green additions, red removals, two lines of context) instead of just "wrote N
 chars", fenced code is syntax-coloured for python/js/go/rust/shell/json out of
-the box, and a turn that runs longer than 8 seconds raises an OSC 9 notification
+the box (exact tokenisation when `pygments` is installed — `pip install
+"smerkil[color]"` — and a small built-in colouriser with no dependency at all
+when it is not), and a turn that runs longer than 8 seconds raises an OSC 9 notification
 so you can look away without missing the answer. Colour and box-drawing appear
 only on a TTY: pipe the output or pass `--plain` and you get one flat header
 line plus plain text, no escapes.

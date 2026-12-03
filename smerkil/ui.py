@@ -1136,8 +1136,8 @@ class StreamView:
             if self.in_code:
                 lang = stripped[3:].strip()
                 self.code_lang = lang
-                from .highlight import Highlighter
-                self.highlighter = Highlighter(lang, t)
+                from .highlight import make_highlighter
+                self.highlighter = make_highlighter(lang, t)
                 c.line(self.indent + t.faint(t.glyph("tl") + t.glyph("h") * 2 +
                                             (f" {lang} " if lang else "")))
             else:

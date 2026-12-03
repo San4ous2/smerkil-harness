@@ -21,5 +21,10 @@ classifiers = [
 [project.scripts]
 smerkil = "smerkil.cli:main"
 
+[project.optional-dependencies]
+# optional: exact syntax colouring in chat code blocks. Without it, a small
+# built-in colouriser is used and the install stays dependency-free.
+color = ["pygments>=2.10"]
+
 [tool.setuptools.packages.find]
 include = ["smerkil*"]
