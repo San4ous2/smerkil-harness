@@ -36,7 +36,7 @@ class MascotArt(unittest.TestCase):
 
     def test_only_ascii_safe_box_glyphs(self):
         # no emoji-presentation codepoints: Windows would render those in colour
-        allowed = set(" ▄▀▐▌▒─│╭╮╰╯◠‿SMERKILchips")
+        allowed = set(" ▄▀▐▌▒─│╭╮╰╯◠‿smerk")
         for row in MASCOT:
             self.assertTrue(set(row) <= allowed, f"stray glyph in {row!r}")
 
@@ -59,10 +59,18 @@ class BannerLayout(unittest.TestCase):
         self.assertEqual(widths.pop(), 98)
 
     def test_mascot_is_drawn_next_to_the_logo(self):
-        text = "\n".join(banner_lines(100))
-        self.assertIn("SMERKIL", text)
-        self.assertIn("chips", text)
+        lines = banner_lines(100)
+        text = "\n".join(lines)
+        # the packet body plus its label
         self.assertIn("▐▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▌", text)
+        self.assertIn("smerk", text)
+        # it sits to the right of the wordmark, not on top of it
+        art = next(l for l in lines if "smerk" in l)
+        self.assertGreater(art.index("smerk"), 60)
+
+    def test_mascot_is_vertically_centered(self):
+        lines = [l for l in banner_lines(100) if "▐▒" in l or "smerk" in l]
+        self.assertEqual(len(lines), 3)  # top band, label, bottom band
 
     def test_narrow_terminal_gets_no_mascot(self):
         text = "\n".join(banner_lines(80))
