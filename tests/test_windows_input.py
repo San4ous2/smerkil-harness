@@ -38,12 +38,12 @@ def _session():
     cfg = AgentConfig(name="default", model="m", base_url="https://example.test/v1")
     chat = ChatSession(Console(t, stream=stream), Path(tempfile.mkdtemp()), cfg,
                        show_banner=False)
-    return chat.console
+    return chat.console, stream
 
 
 class WindowsPrompt(unittest.TestCase):
     def _run(self, keys, history=None):
-        console = _session()
+        console, _ = _session()
         fake = _FakeMsvcrt(keys)
         tty_stdin = mock.Mock()
         tty_stdin.isatty.return_value = True
@@ -69,6 +69,47 @@ class WindowsPrompt(unittest.TestCase):
         # Same contract as Ctrl+D on POSIX: the caller sees EOF, not a hang.
         with self.assertRaises(EOFError):
             self._run(["\x1a"])
+
+
+class FrameCursor(unittest.TestCase):
+    """The green block has to be the only cursor while the box is open."""
+
+    def runTest(self):  # pragma: no cover - placeholder
+        pass
+
+    def _paint(self, keys):
+        console, stream = _session()
+        fake = _FakeMsvcrt(keys)
+        tty_stdin = mock.Mock()
+        tty_stdin.isatty.return_value = True
+        tty_stdout = mock.Mock()
+        tty_stdout.isatty.return_value = True
+        env = {k: v for k, v in os.environ.items() if k != "TERM"}
+        with mock.patch.dict(sys.modules, {"msvcrt": fake}), \
+                mock.patch.object(os, "name", "nt"), \
+                mock.patch.object(sys, "stdin", tty_stdin), \
+                mock.patch.object(sys, "stdout", tty_stdout), \
+                mock.patch.dict(os.environ, env, clear=True):
+            console.input_box(title="smerkil", history=[])
+        return stream.getvalue()
+
+    def test_native_cursor_is_hidden_and_restored(self):
+        out = self._paint(list("hi\r"))
+        self.assertIn("\x1b[?25l", out)
+        self.assertIn("\x1b[?25h", out)
+
+    def test_block_cursor_sits_inside_the_frame(self):
+        console, _ = _session()
+        out = self._paint(list("hi\r"))
+        glyph = console.theme.glyph("cursor")
+        self.assertTrue(any("hi" in line and glyph in line for line in out.split("\n")))
+
+    def test_no_empty_row_under_the_frame(self):
+        # The console cursor used to park on a blank line below the box and
+        # blink there next to the green block: the redraw wrote a newline after
+        # the bottom border. Now it rewinds to the frame's own top row.
+        out = self._paint(list("hi\x08\r"))
+        self.assertIn("\x1b[2A\r", out)
 
 
 if __name__ == "__main__":

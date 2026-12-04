@@ -780,13 +780,15 @@ class Console:
         def redraw() -> None:
             nonlocal rows
             if rows:
-                self.write(f"\033[{rows}A")
+                self.write(f"\033[{rows}A\r")     # back to the block's top row
                 for _ in range(rows):
                     self.write("\033[2K\n")
-                self.write(f"\033[{rows}A")
+                self.write(f"\033[{rows}A\r")
             lines = block()
-            self.write("\n".join(lines) + "\n")
-            rows = len(lines)
+            # No newline after the last row: the console cursor has to stay
+            # inside the frame, otherwise it blinks on the empty line below.
+            self.write("\r\n".join(lines))
+            rows = max(0, len(lines) - 1)
 
         import codecs
         from collections import deque
@@ -852,6 +854,9 @@ class Console:
         try:
             if posix:
                 tty.setcbreak(fd)
+            # Hide the real console cursor: it would blink on the row under the
+            # frame and fight with the green block inside it.
+            self.write("\033[?25l")
             self.arm_idle_blink(self.first_blink)
             redraw()
             while True:
@@ -906,16 +911,17 @@ class Console:
                     buf.append(ch)
                 redraw()
         finally:
+            self.write("\033[?25h")
             if posix and saved is not None:
                 termios.tcsetattr(fd, termios.TCSADRAIN, saved)
         text = "".join(buf)
         # final paint without the block cursor
         if rows:
-            self.write(f"\033[{rows}A")
-            for _ in range(rows):
+            self.write(f"\033[{rows}A\r")
+            for _ in range(rows + 1):
                 self.write("\033[2K\n")
-            self.write(f"\033[{rows}A")
-        self.write("\n".join(block(cursor_on=False)[:-1] if hint else block(cursor_on=False)) + "\n")
+            self.write(f"\033[{rows + 1}A\r")
+        self.write("\r\n".join(block(cursor_on=False)[:-1] if hint else block(cursor_on=False)) + "\r\n")
         return text
 
     def you(self, text: str) -> None:
