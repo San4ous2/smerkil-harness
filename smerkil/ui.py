@@ -53,6 +53,41 @@ def terminal_width(default: int = 92) -> int:
         return default
 
 
+def _win_raw_input() -> Optional[Callable[[], None]]:
+    """Read keys one at a time on Windows, like termios cbreak does on POSIX.
+
+    A cooked console hands its buffer over only after Enter and echoes every
+    key itself, which both doubles the text in the framed prompt and makes a
+    paste submit on its first newline. Returns a restore callable, or None when
+    the console cannot be switched (no tty, redirected streams, no kernel32).
+    """
+    if os.name != "nt":                       # pragma: no cover - Windows only
+        return None
+    try:
+        import ctypes
+
+        kernel32 = ctypes.windll.kernel32
+        handle = kernel32.GetStdHandle(-10)    # STD_INPUT_HANDLE
+        mode = ctypes.c_uint32()
+        if not kernel32.GetConsoleMode(handle, ctypes.byref(mode)):
+            return None
+        saved = mode.value
+        ENABLE_PROCESSED_INPUT, ENABLE_LINE_INPUT, ENABLE_ECHO_INPUT = 0x1, 0x2, 0x4
+        if not kernel32.SetConsoleMode(
+                handle, saved & ~(ENABLE_PROCESSED_INPUT | ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT)):
+            return None
+    except Exception:                          # pragma: no cover - Windows only
+        return None
+
+    def restore() -> None:                     # pragma: no cover - Windows only
+        try:
+            kernel32.SetConsoleMode(handle, saved)
+        except Exception:
+            pass
+
+    return restore
+
+
 def supports_unicode() -> bool:
     enc = (getattr(sys.stdout, "encoding", "") or "").lower()
     if "utf" in enc:
@@ -702,11 +737,13 @@ class Console:
     def input_box(self, hint: str = "", title: str = "smerkil",
                   history: Optional[List[str]] = None,
                   completer: Optional[Callable[[str], Optional[str]]] = None) -> str:
-        """Read one line inside a rounded frame.
+        """Read a message inside a rounded frame — one line, or many pasted ones.
 
-        Draws `╭─ smerkil ──╮ │ › text │ ╰──╯` and redraws on every keystroke, so
-        the frame stays closed while you type. Falls back to a plain prompt on
-        pipes, dumb terminals and no-Unicode locales.
+        Draws `╭─ smerkil ──╮ │ › text │ ╰──╯` and redraws on every keystroke.
+        Bracketed paste (POSIX) and a burst heuristic (Windows, terminals that
+        don't advertise it) make a pasted block land in the buffer as-is instead
+        of submitting on the first newline; Enter outside a paste sends it.
+        Falls back to a plain prompt on pipes, dumb terminals and no-Unicode.
         """
         t = self.theme
         keeper = history if history is not None else []
@@ -724,37 +761,43 @@ class Console:
 
         width = max(30, t.width)
         text_room = max(12, width - 6)  # "│ › " + text + " │"
+        max_rows = 12                   # a 300-line paste must not eat the screen
         arrow = t.accent(t.glyph("arrow"))
         cursor = t.accent(t.glyph("cursor"))
         buf: List[str] = []
         hist_idx = len(keeper)
         draft = ""
-        rows = 0
+        painted = 0
 
         def wrapped() -> List[str]:
             text = "".join(buf)
             if not text:
                 return [""]
             out: List[str] = []
-            cur = ""
-            for word in text.split(" "):
-                while len(word) > text_room:
-                    if cur:
+            for para in text.split("\n"):
+                if not para:
+                    out.append("")
+                    continue
+                cur = ""
+                for word in para.split(" "):
+                    while len(word) > text_room:
+                        if cur:
+                            out.append(cur)
+                            cur = ""
+                        out.append(word[:text_room])
+                        word = word[text_room:]
+                    candidate = word if not cur else cur + " " + word
+                    if len(candidate) <= text_room:
+                        cur = candidate
+                    else:
                         out.append(cur)
-                        cur = ""
-                    out.append(word[:text_room])
-                    word = word[text_room:]
-                candidate = word if not cur else cur + " " + word
-                if len(candidate) <= text_room:
-                    cur = candidate
-                else:
-                    out.append(cur)
-                    cur = word
-            out.append(cur)
+                        cur = word
+                out.append(cur)
             return out
 
         def block(cursor_on: bool = True) -> List[str]:
             h, v = t.glyph("h"), t.glyph("v")
+            side = t.rgb(EDGE_SIDE, v)
             face = self.face_frame(self._face)
             label = f" {face} {title} " if (face and title) else (
                 f" {face} " if face else (f" {title} " if title else ""))
@@ -762,15 +805,20 @@ class Console:
             lines = [t.rgb(EDGE_TOP, t.glyph("tl") + h) + t.accent(label)
                      + t.rgb(EDGE_TOP, h * max(0, width - 3 - used) + t.glyph("tr"))]
             chunks = wrapped()
-            for i, chunk in enumerate(chunks):
-                prefix = arrow + " " if i == 0 else "  "
-                last = i == len(chunks) - 1
+            hidden = max(0, len(chunks) - max_rows)
+            shown = chunks[hidden:]
+            if hidden:
+                note = f"… {hidden} earlier line(s)"
+                lines.append(side + " " + t.faint(note) + " " * max(
+                    0, width - 4 - len(note)) + " " + side)
+            for i, chunk in enumerate(shown):
+                prefix = arrow + " " if (hidden == 0 and i == 0) else "  "
+                last = i == len(shown) - 1
                 body = prefix + t.text(chunk) + (cursor if last and cursor_on else "")
                 used = self.visible_len(prefix + chunk)
                 if last and cursor_on:
                     used += 1
                 pad = width - 4 - used
-                side = t.rgb(EDGE_SIDE, v)
                 lines.append(side + " " + body + " " * max(0, pad) + " " + side)
             lines.append(t.rgb(EDGE_BOTTOM, t.glyph("bl") + h * (width - 2) + t.glyph("br")))
             if hint:
@@ -778,19 +826,26 @@ class Console:
             return lines
 
         def redraw() -> None:
-            nonlocal rows
-            if rows:
-                self.write(f"\033[{rows}A\r")     # back to the block's top row
-                for _ in range(rows):
-                    self.write("\033[2K\n")
-                self.write(f"\033[{rows}A\r")
+            nonlocal painted
             lines = block()
+            if painted:
+                if painted > 1:
+                    self.write(f"\033[{painted - 1}A")
+                self.write("\r")
+                for i in range(painted):
+                    self.write("\033[2K")
+                    if i < painted - 1:
+                        self.write("\n")
+                if painted > 1:
+                    self.write(f"\033[{painted - 1}A")
+                self.write("\r")
             # No newline after the last row: the console cursor has to stay
             # inside the frame, otherwise it blinks on the empty line below.
             self.write("\r\n".join(lines))
-            rows = max(0, len(lines) - 1)
+            painted = len(lines)
 
         import codecs
+        import time as _time
         from collections import deque
 
         decoder = codecs.getincrementaldecoder("utf-8")("replace")
@@ -812,7 +867,7 @@ class Console:
                     except (ImportError, OSError, ValueError):
                         return sys.stdin.read(1)
                     try:
-                        chunk = os.read(fd, 1024)
+                        chunk = os.read(fd, 65536)
                     except OSError:
                         return None
                     if not chunk:
@@ -830,7 +885,6 @@ class Console:
                 the ANSI escape sequence the loop below already understands.
                 """
                 import msvcrt
-                import time as _time
 
                 deadline = None if timeout is None else _time.time() + timeout
                 while not pending:
@@ -848,18 +902,118 @@ class Console:
                         return ch
                     if deadline is not None and _time.time() >= deadline:
                         return None
-                    _time.sleep(0.01)
+                    _time.sleep(0.005)
                 return pending.popleft()
 
+        def add_text(raw: str) -> None:
+            """Insert pasted text literally: newlines are content, not submits."""
+            text = raw.replace("\r\n", "\n").replace("\r", "\n")
+            text = text.replace("\t", "    ")
+            if text:
+                buf.extend(text)
+
+        def read_paste() -> str:
+            """Everything up to the bracketed-paste end marker."""
+            chunks: List[str] = []
+            while True:
+                ch = poll(0.5)
+                if ch in (None, ""):
+                    break
+                chunks.append(ch)
+                if "".join(chunks[-6:]) == "\x1b[201~":
+                    return "".join(chunks[:-6])
+            return "".join(chunks)
+
+        def drain() -> None:
+            """Move every key the terminal has already queued into `pending`.
+
+            A pasted block lands in the console buffer in one go, so this is
+            what separates "there is more of this paste" from "Enter, and the
+            user is waiting" without guessing from timing. Arrow keys come back
+            as a two-byte prefix on Windows and are re-encoded as ANSI.
+            """
+            if posix:
+                try:
+                    import select
+                except ImportError:
+                    return
+                while True:
+                    try:
+                        if not select.select([fd], [], [], 0)[0]:
+                            return
+                        chunk = os.read(fd, 65536)
+                    except (OSError, ValueError):
+                        return
+                    if not chunk:
+                        return
+                    pending.extend(decoder.decode(chunk))
+            else:
+                import msvcrt
+                while msvcrt.kbhit():
+                    ch = msvcrt.getwch()
+                    if ch in ("\x00", "\xe0"):
+                        seq = {"H": "[A", "P": "[B", "K": "[D", "M": "[C"}.get(msvcrt.getwch(), "")
+                        if seq:
+                            pending.append("\x1b")
+                            pending.extend(seq)
+                    elif ch == "\x1a":       # Ctrl+Z is EOF on Windows
+                        pending.append("\x04")
+                    else:
+                        pending.append(ch)
+
+        def more_ready(wait: float = 0.0) -> bool:
+            """True when another key is already queued (a paste, not Enter).
+
+            A human's Enter arrives alone; a pasted block arrives as a burst. On
+            Windows the grace `wait` covers a console that hands the block over
+            in a few pieces.
+            """
+            if pending:
+                return True
+            if posix:
+                if wait <= 0:
+                    return False
+                try:
+                    import select
+                    return bool(select.select([fd], [], [], wait)[0])
+                except (ImportError, OSError, ValueError):
+                    return False
+            try:
+                import msvcrt
+                if wait <= 0:
+                    return bool(msvcrt.kbhit())
+                end = _time.time() + wait
+                while _time.time() < end:
+                    if msvcrt.kbhit():
+                        return True
+                    _time.sleep(0.003)
+                return bool(msvcrt.kbhit())
+            except Exception:
+                return False
+
+        restore_console = None if posix else _win_raw_input()
         try:
             if posix:
                 tty.setcbreak(fd)
             # Hide the real console cursor: it would blink on the row under the
             # frame and fight with the green block inside it.
             self.write("\033[?25l")
+            if posix:
+                # Ask the terminal to fence pastes, so a pasted "\n" can never
+                # be mistaken for Enter.
+                self.write("\033[?2004h")
             self.arm_idle_blink(self.first_blink)
             redraw()
+            # Repainting after every character turns a long paste into a crawl:
+            # the screen is refreshed once the burst has been swallowed.
+            dirty = False
+            last_nl = False
+            paste_done = False
             while True:
+                if dirty and not more_ready():
+                    redraw()
+                    dirty = False
+                drain()
                 ch = poll(0.25)
                 if ch is None:
                     if self.idle_tick():          # Smerk blinks while you think
@@ -867,8 +1021,30 @@ class Console:
                     continue
                 if ch == "":
                     raise EOFError
+                # Everything the terminal had already queued now sits in
+                # `pending`: more of it means a paste, an empty queue means a
+                # human pressed Enter.
+                burst = bool(pending) or more_ready(0.015)
                 if ch in ("\r", "\n"):
+                    if ch == "\n" and last_nl:
+                        last_nl = False            # the LF of a pasted CRLF pair
+                        continue
+                    # Inside a paste a line break is content; after a fenced
+                    # paste the next one is the user's Enter, whatever the
+                    # terminal still had queued behind it.
+                    if burst and not paste_done:
+                        buf.append("\n")
+                        last_nl = True
+                        dirty = True
+                        continue
+                    if dirty:
+                        # Show the text you typed — with its cursor — before it
+                        # is repainted as a sent message.
+                        redraw()
+                        dirty = False
                     break
+                last_nl = False
+                paste_done = False
                 if ch == "\x03":
                     raise KeyboardInterrupt
                 if ch == "\t":
@@ -879,7 +1055,7 @@ class Console:
                             proposal = None
                         if proposal and proposal != "".join(buf):
                             buf = list(proposal)
-                            redraw()
+                            dirty = True
                     continue
                 if ch == "\x04":
                     if not buf:
@@ -890,12 +1066,20 @@ class Console:
                         buf.pop()
                 elif ch == "\x1b":
                     seq = ""
-                    while len(seq) < 2:
+                    while len(seq) < 7:
                         nxt = poll(0.02)
                         if not nxt:
                             break
                         seq += nxt
-                    if seq == "[A" and keeper:
+                        if nxt == "~" or nxt.isalpha():
+                            break
+                    if seq == "[200~":
+                        add_text(read_paste())
+                        # The paste is over: the next Enter submits, even if it
+                        # was already queued behind the end marker.
+                        paste_done = True
+                        dirty = True
+                    elif seq == "[A" and keeper:
                         if hist_idx == len(keeper):
                             draft = "".join(buf)
                         hist_idx = max(0, hist_idx - 1)
@@ -909,19 +1093,30 @@ class Console:
                         continue
                 elif ch.isprintable():
                     buf.append(ch)
-                redraw()
+                dirty = True
         finally:
+            if posix:
+                self.write("\033[?2004l")
             self.write("\033[?25h")
+            if restore_console is not None:
+                restore_console()
             if posix and saved is not None:
                 termios.tcsetattr(fd, termios.TCSADRAIN, saved)
-        text = "".join(buf)
+        text = "".join(buf).rstrip("\r\n")
         # final paint without the block cursor
-        if rows:
-            self.write(f"\033[{rows}A\r")
-            for _ in range(rows + 1):
-                self.write("\033[2K\n")
-            self.write(f"\033[{rows + 1}A\r")
-        self.write("\r\n".join(block(cursor_on=False)[:-1] if hint else block(cursor_on=False)) + "\r\n")
+        if painted:
+            if painted > 1:
+                self.write(f"\033[{painted - 1}A")
+            self.write("\r")
+            for i in range(painted):
+                self.write("\033[2K")
+                if i < painted - 1:
+                    self.write("\n")
+            if painted > 1:
+                self.write(f"\033[{painted - 1}A")
+            self.write("\r")
+        final = block(cursor_on=False)
+        self.write("\r\n".join(final) + "\r\n")
         return text
 
     def you(self, text: str) -> None:
