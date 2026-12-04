@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import random
+import threading
 import ssl
 import time
 import urllib.error
@@ -19,6 +20,14 @@ TRANSIENT_STATUSES = (429, 500, 502, 503, 504)
 
 class LLMError(Exception):
     pass
+
+
+class Cancelled(Exception):
+    """The user aborted the generation (Esc Esc in the TUI).
+
+    Raised from the SSE reader so a half-read stream never turns into a
+    fabricated answer or a bogus usage record.
+    """
 
 
 class ModelFallbackExhausted(LLMError):
@@ -41,6 +50,8 @@ class LLMClient:
         self.api_key = api_key
         self.timeout = timeout
         self.last_good_model: str = ""  # sticky failover: model that last served
+        # Set by the TUI while a turn is streaming; checked between chunks.
+        self.cancel: Optional[threading.Event] = None
 
     # ---------------- retries ----------------
     def _retry_after(self, headers: Any) -> Optional[float]:
@@ -68,6 +79,8 @@ class LLMClient:
         }
         last_err = "unknown error"
         for attempt in range(max_attempts):
+            if self.cancel is not None and self.cancel.is_set():
+                raise Cancelled()
             try:
                 if payload.get("stream"):
                     return self._request_stream(url, body, headers, on_delta, on_tool)
@@ -220,8 +233,18 @@ class LLMClient:
         model = None
         done = False
         buf = b""
+        # read1() returns as soon as one underlying read has data; plain read(n)
+        # on a chunked body blocks until n bytes are buffered, which would freeze
+        # the stream (and the cancel check below) for the whole answer.
+        read = getattr(resp, "read1", None) or resp.read
         while not done:
-            chunk = resp.read(8192)
+            if self.cancel is not None and self.cancel.is_set():
+                raise Cancelled()
+            try:
+                chunk = read(8192)
+            except NotImplementedError:
+                read = resp.read
+                chunk = read(8192)
             if not chunk:
                 break
             buf += chunk

@@ -1104,7 +1104,9 @@ class ProgressLine:
             clock = t.faint(f"{elapsed:.1f}s")
             text = f"  {frame} {body}… {clock}"
             self.console._progress_active = True
-            self.console.write("\r" + self.console.clip(text, t.width - 1))
+            # Clear the whole row before repainting: a shorter clock must not
+            # leave digits from the previous frame behind ("29.9s" under "22.3s").
+            self.console.write("\r\033[2K" + self.console.clip(text, t.width - 1))
             i += 1
             self._stop.wait(0.09)
         self.console.clear_progress()

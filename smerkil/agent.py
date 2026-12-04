@@ -18,7 +18,7 @@ from .compaction import Compactor, ModelSummarizer, TruncatingSummarizer
 from .config import AgentConfig
 from .confirm import ConfirmGate, confirm_from_config, confirm_from_env
 from .hooks import HookRunner
-from .llm import LLMClient, LLMError
+from .llm import LLMClient, LLMError, Cancelled
 from .memory import MemoryStore
 from .memory_tools import MemoryForget, MemorySave, MemorySearch
 from .mcp import MCPManager, load_mcp_config
@@ -199,12 +199,17 @@ class Agent:
 
     # ---------------- loop ----------------
     def run(self, goal: str, max_turns: Optional[int] = None,
-            history: Optional[List[Dict[str, Any]]] = None) -> str:
+            history: Optional[List[Dict[str, Any]]] = None,
+            cancel: Optional[Any] = None) -> str:
         """Run the agent loop. If `history` is a list, prior conversation
         turns are prepended (chat mode) and everything from this run is
         appended back into it, so successive calls share context."""
         guard = self.cfg.guardrails
         turns = max_turns or guard.max_turns
+        # Esc Esc in the TUI sets this; the SSE reader raises Cancelled.
+        client = getattr(self, "client", None)
+        if client is not None:
+            client.cancel = cancel
         budget = Budget(guard.max_tokens, guard.max_usd).model(self.cfg.model)
         self.trace["run_id"] = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S-") + f"{os.getpid()}"
 
@@ -257,6 +262,8 @@ class Agent:
                 self.trace["stop_reason"] = "budget_exhausted"
                 break
 
+            if cancel is not None and cancel.is_set():
+                raise Cancelled()
             messages = self.compactor.maybe_compact(messages)
             self._emit("turn_start", turn=turn)
 
@@ -362,6 +369,8 @@ class Agent:
                     denial = self.confirm.check(n, a)
                     if denial is not None:
                         blocked[cid] = denial
+            if cancel is not None and cancel.is_set():
+                raise Cancelled()
             results = execute_tools_parallel(self.tools, builtin_calls)
             for cid, n, a in mcp_calls:
                 try:

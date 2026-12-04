@@ -11,11 +11,13 @@ import contextlib
 import json
 import os
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from .agent import Agent, AgentRunError
+from .llm import Cancelled
 from .budget import Budget
 from .config import AgentConfig
 from .providers import detect_provider, load_credentials, mask_key
@@ -62,6 +64,88 @@ COMMANDS = [
     ("/clear", "forget the conversation (keep durable memory)"),
     ("/exit", "leave"),
 ]
+
+
+class _KeyWatch:
+    """Listen for Esc Esc while a turn streams, so generation can be stopped.
+
+    POSIX waits in select() on the raw stdin fd. Windows has no termios and a
+    blocked msvcrt.getwch() could not be woken when the turn ends, so there it
+    spins on kbhit() and leaves as soon as the stop event is set.
+    """
+
+    ESC_WINDOW = 1.2          # seconds allowed between the two presses
+
+    def __init__(self, on_double_escape):
+        self._on_double_escape = on_double_escape
+        self._stop = threading.Event()
+        self._last_esc = 0.0
+        self._thread: Optional[threading.Thread] = None
+
+    def start(self) -> "_KeyWatch":
+        stream = getattr(sys, "stdin", None)
+        if stream is None or not stream.isatty():
+            return self
+        target = self._loop_posix if os.name == "posix" else self._loop_win
+        self._thread = threading.Thread(target=target, daemon=True)
+        self._thread.start()
+        return self
+
+    def stop(self) -> None:
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=0.5)
+            self._thread = None
+
+    def _hit(self) -> None:
+        now = time.time()
+        if self._last_esc and now - self._last_esc <= self.ESC_WINDOW:
+            self._last_esc = 0.0
+            self._on_double_escape()
+        else:
+            self._last_esc = now
+
+    def _loop_posix(self) -> None:
+        import select
+        import termios
+        fd = sys.stdin.fileno()
+        saved = termios.tcgetattr(fd)
+        attrs = termios.tcgetattr(fd)
+        attrs[3] &= ~(termios.ICANON | termios.ECHO | termios.ISIG)
+        attrs[6][termios.VMIN] = 0
+        attrs[6][termios.VTIME] = 0
+        termios.tcsetattr(fd, termios.TCSADRAIN, attrs)
+        try:
+            while not self._stop.is_set():
+                if not select.select([fd], [], [], 0.05)[0]:
+                    continue
+                try:
+                    ch = os.read(fd, 1)
+                except OSError:
+                    return
+                if ch == b"\x1b":
+                    self._hit()
+                elif ch == b"\x03":
+                    # ISIG is off while streaming: Ctrl+C arrives as a byte,
+                    # so keep it working as "stop this turn" (one press).
+                    self._on_double_escape()
+        finally:
+            try:
+                termios.tcsetattr(fd, termios.TCSADRAIN, saved)
+            except Exception:
+                pass
+
+    def _loop_win(self) -> None:
+        import msvcrt
+        while not self._stop.is_set():
+            if msvcrt.kbhit():
+                ch = msvcrt.getwch()
+                if ch in ("\x00", "\xe0"):       # arrow / function-key prefix
+                    if msvcrt.kbhit():
+                        msvcrt.getwch()
+                elif ch == "\x1b":
+                    self._hit()
+            self._stop.wait(0.02)
 
 
 class ChatSession:
@@ -214,10 +298,27 @@ class ChatSession:
         started = time.time()
         self.console.line()
         self._start_spinner("")
+        cancel = threading.Event()
+        watch: Optional[_KeyWatch] = None
         try:
+            # muted_echo() rewrites the tty mode, so the watcher has to take it
+            # over afterwards — otherwise canonical mode comes back and Esc
+            # just sits in the line buffer until Enter.
             with muted_echo():
+                watch = _KeyWatch(cancel.set).start()
                 result = agent.run(message, max_turns=self.max_turns,
-                                   history=self.history)
+                                   history=self.history, cancel=cancel)
+        except Cancelled:
+            # Esc Esc: drop the half-read stream, keep the session alive
+            self._stop_spinner()
+            if self._stream is not None:
+                self._stream.flush()
+                self._stream = None
+            self._heal_history()
+            self.console.line()
+            self.console.hint(f"  {t.muted('stopped')} — nothing after this ran. "
+                              f"{t.faint('ask again, or /exit to leave')}")
+            return
         except KeyboardInterrupt:
             # ctrl-c ends the turn, not the session
             self._stop_spinner()
@@ -245,6 +346,8 @@ class ChatSession:
                 self.history.pop()  # keep the transcript usable
             return
         finally:
+            if watch is not None:
+                watch.stop()
             self._stop_spinner()
         elapsed = time.time() - started
         if self._stream is None and (not self.console.theme.enabled or not result):
@@ -418,6 +521,7 @@ class ChatSession:
         hint = (f"{t.accent('/help')} {t.muted('commands')}   "
                 f"{t.muted('/exit')} {t.muted('to leave')}   "
                 f"{t.muted('↑↓')} {t.muted('history')}")
+        ctrl_c_at = 0.0
         try:
             while True:
                 try:
@@ -428,7 +532,15 @@ class ChatSession:
                     self.console.line()
                     break
                 except KeyboardInterrupt:
+                    # opencode-style: one Ctrl+C arms the exit, the next
+                    # one within two seconds actually leaves.
+                    now = time.time()
                     self.console.line()
+                    if now - ctrl_c_at <= 2.0:
+                        break
+                    ctrl_c_at = now
+                    self.console.hint(
+                        f"  {t.muted('press ctrl-c again to exit, or /exit')}")
                     continue
                 text = raw.strip()
                 if not text:
