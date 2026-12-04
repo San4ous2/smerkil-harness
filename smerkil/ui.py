@@ -715,8 +715,12 @@ class Console:
         if not interactive:
             self.user_prompt()
             return input("")
-        import termios
-        import tty
+        # POSIX gives us termios/tty; Windows has neither, and the console
+        # reads keys through msvcrt instead (see poll() below).
+        posix = os.name == "posix"
+        if posix:
+            import termios
+            import tty
 
         width = max(30, t.width)
         text_room = max(12, width - 6)  # "│ › " + text + " │"
@@ -784,36 +788,70 @@ class Console:
             self.write("\n".join(lines) + "\n")
             rows = len(lines)
 
-        fd = sys.stdin.fileno()
-        saved = termios.tcgetattr(fd)
-        # Read the raw fd, not sys.stdin: a buffered reader would hide already
-        # received keystrokes from the poll() below and make pastes crawl.
         import codecs
         from collections import deque
 
         decoder = codecs.getincrementaldecoder("utf-8")("replace")
         pending: "deque[str]" = deque()
 
-        def poll(timeout: float) -> Optional[str]:
-            """Next character, or None when nothing arrived in `timeout` s."""
-            while not pending:
-                try:
-                    import select
-                    if not select.select([fd], [], [], timeout)[0]:
+        if posix:
+            # Read the raw fd, not sys.stdin: a buffered reader would hide
+            # already received keystrokes and make pastes crawl.
+            fd = sys.stdin.fileno()
+            saved = termios.tcgetattr(fd)
+
+            def poll(timeout: float) -> Optional[str]:
+                """Next character, or None when nothing arrived in `timeout` s."""
+                while not pending:
+                    try:
+                        import select
+                        if not select.select([fd], [], [], timeout)[0]:
+                            return None
+                    except (ImportError, OSError, ValueError):
+                        return sys.stdin.read(1)
+                    try:
+                        chunk = os.read(fd, 1024)
+                    except OSError:
                         return None
-                except (ImportError, OSError, ValueError):
-                    return sys.stdin.read(1)
-                try:
-                    chunk = os.read(fd, 1024)
-                except OSError:
-                    return None
-                if not chunk:
-                    return ""
-                pending.extend(decoder.decode(chunk))
-            return pending.popleft()
+                    if not chunk:
+                        return ""
+                    pending.extend(decoder.decode(chunk))
+                return pending.popleft()
+        else:
+            fd = -1
+            saved = None
+
+            def poll(timeout: float) -> Optional[str]:
+                """Windows: msvcrt has no timeouts, so spin on kbhit().
+
+                Arrow keys arrive as a two-byte prefix; they are re-encoded as
+                the ANSI escape sequence the loop below already understands.
+                """
+                import msvcrt
+                import time as _time
+
+                deadline = None if timeout is None else _time.time() + timeout
+                while not pending:
+                    if msvcrt.kbhit():
+                        ch = msvcrt.getwch()
+                        if ch in ("\x00", "\xe0"):
+                            code = msvcrt.getwch()
+                            seq = {"H": "[A", "P": "[B", "K": "[D", "M": "[C"}.get(code, "")
+                            pending.extend(seq)
+                            if not seq:
+                                return ""
+                            return "\x1b"
+                        if ch == "\x1a":     # Ctrl+Z is EOF on Windows
+                            return "\x04"
+                        return ch
+                    if deadline is not None and _time.time() >= deadline:
+                        return None
+                    _time.sleep(0.01)
+                return pending.popleft()
 
         try:
-            tty.setcbreak(fd)
+            if posix:
+                tty.setcbreak(fd)
             self.arm_idle_blink(self.first_blink)
             redraw()
             while True:
@@ -868,7 +906,8 @@ class Console:
                     buf.append(ch)
                 redraw()
         finally:
-            termios.tcsetattr(fd, termios.TCSADRAIN, saved)
+            if posix and saved is not None:
+                termios.tcsetattr(fd, termios.TCSADRAIN, saved)
         text = "".join(buf)
         # final paint without the block cursor
         if rows:
