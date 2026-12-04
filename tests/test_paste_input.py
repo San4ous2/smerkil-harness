@@ -57,27 +57,35 @@ class WindowsPaste(unittest.TestCase):
     """Windows has no bracketed paste: the burst heuristic has to carry it."""
 
     def _run(self, keys):
-        console, _ = _console()
+        console, stream = _console()
         fake = _FakeMsvcrt(keys)
         env = {k: v for k, v in os.environ.items() if k != "TERM"}
         with mock.patch.dict(sys.modules, {"msvcrt": fake}), \
                 mock.patch.object(os, "name", "nt"), \
                 mock.patch.object(sys, "stdin", _tty_streams()), \
                 mock.patch.object(sys, "stdout", _tty_streams()), \
-                mock.patch.dict(os.environ, env, clear=True):
-            return console.input_box(title="smerkil", history=[])
+            mock.patch.dict(os.environ, env, clear=True):
+                text = console.input_box(title="smerkil", history=[])
+        return text, stream.getvalue()
 
     def test_pasted_block_keeps_its_newlines(self):
         # Every "\r" inside the paste is a line break, not a submit.
-        text = self._run(list(BLOCK.replace("\n", "\r")) + ["\r"])
+        text, _ = self._run(list(BLOCK.replace("\n", "\r")) + ["\r"])
         self.assertEqual(text, BLOCK.rstrip("\n"))
 
+    def test_long_paste_is_drawn_as_a_window(self):
+        # 40 pasted lines must not push 40 rows of frame up the screen.
+        block = [f"line {i}" for i in range(40)]
+        text, out = self._run(list("\r".join(block)) + ["\r"])
+        self.assertEqual(text, "\n".join(block))
+        self.assertIn("earlier line(s)", out)
+
     def test_enter_alone_still_submits(self):
-        self.assertEqual(self._run(list("hi\r")), "hi")
+        self.assertEqual(self._run(list("hi\r"))[0], "hi")
 
     def test_paste_of_a_single_long_line(self):
         line = "x = [" + ", ".join(str(i) for i in range(400)) + "]"
-        self.assertEqual(self._run(list(line + "\r")), line)
+        self.assertEqual(self._run(list(line + "\r"))[0], line)
 
 
 class PosixPaste(unittest.TestCase):
