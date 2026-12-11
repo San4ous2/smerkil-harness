@@ -127,3 +127,60 @@ class PosixPaste(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class EditingKeys(unittest.TestCase):
+    """The prompt is a real line editor: arrows move a caret, text edits there."""
+
+    @classmethod
+    def setUpClass(cls):
+        t = Theme()
+        t.unicode = False       # the test console runs in ASCII mode
+        cls.cursor = t.glyph("cursor")
+
+    def _run(self, keys):
+        console, stream = _console()
+        fake = _FakeMsvcrt(keys)
+        env = {k: v for k, v in os.environ.items() if k != "TERM"}
+        with mock.patch.dict(sys.modules, {"msvcrt": fake}), \
+                mock.patch.object(os, "name", "nt"), \
+                mock.patch.object(sys, "stdin", _tty_streams()), \
+                mock.patch.object(sys, "stdout", _tty_streams()), \
+                mock.patch.dict(os.environ, env, clear=True):
+            text = console.input_box(title="smerkil", history=[])
+        return text, stream.getvalue()
+
+    def test_left_arrow_inserts_in_the_middle(self):
+        text, _ = self._run(list("helo") + ["\x00", "K", "l", "\r"])
+        self.assertEqual(text, "hello")
+
+    def test_left_arrow_stops_at_the_start(self):
+        text, _ = self._run(list("ab") + ["\x00", "K"] * 5 + ["X", "\r"])
+        self.assertEqual(text, "Xab")
+
+    def test_right_arrow_moves_back(self):
+        text, _ = self._run(list("ab") + ["\x00", "K"] * 3 + ["\x00", "M", "X", "\r"])
+        self.assertEqual(text, "aXb")
+
+    def test_delete_removes_the_character_under_the_caret(self):
+        text, _ = self._run(list("hello") + ["\x00", "K"] * 2 + ["\x00", "S", "\r"])
+        self.assertEqual(text, "helo")
+
+    def test_home_and_end(self):
+        text, _ = self._run(list("ello") + ["\x00", "G", "h", "\x00", "O", "!", "\r"])
+        self.assertEqual(text, "hello!")
+
+    def test_backspace_deletes_before_the_caret(self):
+        text, _ = self._run(list("helloo") + ["\x00", "K", "\x7f", "\r"])
+        self.assertEqual(text, "hello")
+
+    def test_final_text_is_rstripped(self):
+        text, _ = self._run(list("hello") + ["\x00", "M", "!", "\r"])
+        self.assertEqual(text, "hello!")
+
+    def test_caret_is_drawn_where_it_sits(self):
+        _, out = self._run(list("hello") + ["\x00", "K", "\x00", "K", "\r"])
+        import re
+        plain = re.sub(r"\x1b\[[0-9;?]*[a-zA-Z]", "", out)
+        # "hel", the block, then "lo" — the block moved, not just the text end.
+        self.assertIn("hel" + self.cursor + "lo", plain)

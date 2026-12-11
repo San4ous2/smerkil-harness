@@ -765,34 +765,42 @@ class Console:
         arrow = t.accent(t.glyph("arrow"))
         cursor = t.accent(t.glyph("cursor"))
         buf: List[str] = []
+        caret = 0                   # index into buf, not into a rendered row
+        caret_on = True             # the block blinks while you sit still
+        blink_at = 0.0
         hist_idx = len(keeper)
         draft = ""
         painted = 0
 
-        def wrapped() -> List[str]:
+        def spans() -> List[Tuple[int, int]]:
+            """Visual rows as [start, end) slices of the flat buffer text.
+
+            Word wrapping has to keep the buffer index of every character, or
+            the caret could not be drawn in the middle of a wrapped line.
+            """
             text = "".join(buf)
-            if not text:
-                return [""]
-            out: List[str] = []
-            for para in text.split("\n"):
-                if not para:
-                    out.append("")
+            out: List[Tuple[int, int]] = []
+            i = 0
+            line_start = 0
+            n = len(text)
+            while i < n:
+                if text[i] == "\n":
+                    out.append((line_start, i))
+                    i += 1
+                    line_start = i
                     continue
-                cur = ""
-                for word in para.split(" "):
-                    while len(word) > text_room:
-                        if cur:
-                            out.append(cur)
-                            cur = ""
-                        out.append(word[:text_room])
-                        word = word[text_room:]
-                    candidate = word if not cur else cur + " " + word
-                    if len(candidate) <= text_room:
-                        cur = candidate
-                    else:
-                        out.append(cur)
-                        cur = word
-                out.append(cur)
+                if i - line_start >= text_room:
+                    brk = text.rfind(" ", line_start, i)
+                    if brk <= line_start:
+                        out.append((line_start, i))
+                        line_start = i
+                        continue
+                    out.append((line_start, brk))
+                    line_start = brk + 1
+                    i = line_start
+                    continue
+                i += 1
+            out.append((line_start, n))
             return out
 
         def block(cursor_on: bool = True) -> List[str]:
@@ -804,20 +812,32 @@ class Console:
             used = self.visible_len(label)
             lines = [t.rgb(EDGE_TOP, t.glyph("tl") + h) + t.accent(label)
                      + t.rgb(EDGE_TOP, h * max(0, width - 3 - used) + t.glyph("tr"))]
-            chunks = wrapped()
-            hidden = max(0, len(chunks) - max_rows)
-            shown = chunks[hidden:]
+            spans_ = spans()
+            hidden = max(0, len(spans_) - max_rows)
+            shown = spans_[hidden:]
+            text = "".join(buf)
+            # Which visible row owns the caret? The last one that contains it.
+            caret_row = None
+            for idx, (s, e) in enumerate(spans_):
+                if s <= caret <= e:
+                    caret_row = idx
             if hidden:
                 note = f"… {hidden} earlier line(s)"
                 lines.append(side + " " + t.faint(note) + " " * max(
                     0, width - 4 - len(note)) + " " + side)
-            for i, chunk in enumerate(shown):
+            for i, (s, e) in enumerate(shown):
+                chunk = text[s:e]
                 prefix = arrow + " " if (hidden == 0 and i == 0) else "  "
-                last = i == len(shown) - 1
-                body = prefix + t.text(chunk) + (cursor if last and cursor_on else "")
-                used = self.visible_len(prefix + chunk)
-                if last and cursor_on:
-                    used += 1
+                col = None
+                if cursor_on and caret_row == hidden + i:
+                    col = caret - s
+                if col is None:
+                    body = prefix + t.text(chunk)
+                    used = self.visible_len(prefix + chunk)
+                else:
+                    body = (prefix + t.text(chunk[:col]) + cursor
+                            + t.text(chunk[col:]))
+                    used = self.visible_len(prefix + chunk) + 1
                 pad = width - 4 - used
                 lines.append(side + " " + body + " " * max(0, pad) + " " + side)
             lines.append(t.rgb(EDGE_BOTTOM, t.glyph("bl") + h * (width - 2) + t.glyph("br")))
@@ -827,7 +847,7 @@ class Console:
 
         def redraw() -> None:
             nonlocal painted
-            lines = block()
+            lines = block(caret_on)
             if painted:
                 if painted > 1:
                     self.write(f"\033[{painted - 1}A")
@@ -892,7 +912,8 @@ class Console:
                         ch = msvcrt.getwch()
                         if ch in ("\x00", "\xe0"):
                             code = msvcrt.getwch()
-                            seq = {"H": "[A", "P": "[B", "K": "[D", "M": "[C"}.get(code, "")
+                            seq = {"H": "[A", "P": "[B", "K": "[D", "M": "[C",
+                                   "G": "[H", "O": "[F", "S": "[3~"}.get(code, "")
                             pending.extend(seq)
                             if not seq:
                                 return ""
@@ -907,10 +928,12 @@ class Console:
 
         def add_text(raw: str) -> None:
             """Insert pasted text literally: newlines are content, not submits."""
+            nonlocal caret
             text = raw.replace("\r\n", "\n").replace("\r", "\n")
             text = text.replace("\t", "    ")
             if text:
-                buf.extend(text)
+                buf[caret:caret] = list(text)
+                caret += len(text)
 
         def read_paste() -> str:
             """Everything up to the bracketed-paste end marker."""
@@ -952,7 +975,8 @@ class Console:
                 while msvcrt.kbhit():
                     ch = msvcrt.getwch()
                     if ch in ("\x00", "\xe0"):
-                        seq = {"H": "[A", "P": "[B", "K": "[D", "M": "[C"}.get(msvcrt.getwch(), "")
+                        seq = {"H": "[A", "P": "[B", "K": "[D", "M": "[C",
+                               "G": "[H", "O": "[F", "S": "[3~"}.get(msvcrt.getwch(), "")
                         if seq:
                             pending.append("\x1b")
                             pending.extend(seq)
@@ -1016,9 +1040,18 @@ class Console:
                 drain()
                 ch = poll(0.25)
                 if ch is None:
-                    if self.idle_tick():          # Smerk blinks while you think
+                    # The block cursor blinks on its own clock; Smerk blinks on
+                    # a slow one, so a waiting prompt is never a dead image.
+                    now_ = _time.time()
+                    if now_ >= blink_at:
+                        blink_at = now_ + 0.53
+                        caret_on = not caret_on
+                        redraw()
+                    elif self.idle_tick():
                         redraw()
                     continue
+                caret_on = True
+                blink_at = _time.time() + 0.53
                 if ch == "":
                     raise EOFError
                 # Everything the terminal had already queued now sits in
@@ -1033,7 +1066,8 @@ class Console:
                     # paste the next one is the user's Enter, whatever the
                     # terminal still had queued behind it.
                     if burst and not paste_done:
-                        buf.append("\n")
+                        buf.insert(caret, "\n")
+                        caret += 1
                         last_nl = True
                         dirty = True
                         continue
@@ -1055,6 +1089,7 @@ class Console:
                             proposal = None
                         if proposal and proposal != "".join(buf):
                             buf = list(proposal)
+                            caret = len(buf)
                             dirty = True
                     continue
                 if ch == "\x04":
@@ -1062,8 +1097,13 @@ class Console:
                         raise EOFError
                     continue
                 if ch in ("\x7f", "\x08"):
-                    if buf:
-                        buf.pop()
+                    if caret > 0:
+                        del buf[caret - 1]
+                        caret -= 1
+                elif ch == "\x01":              # Ctrl+A / Ctrl+E: start / end
+                    caret = 0
+                elif ch == "\x05":
+                    caret = len(buf)
                 elif ch == "\x1b":
                     seq = ""
                     while len(seq) < 7:
@@ -1084,15 +1124,27 @@ class Console:
                             draft = "".join(buf)
                         hist_idx = max(0, hist_idx - 1)
                         buf = list(keeper[hist_idx])
+                        caret = len(buf)
                     elif seq == "[B" and keeper:
                         hist_idx = min(len(keeper), hist_idx + 1)
                         buf = list(draft if hist_idx == len(keeper) else keeper[hist_idx])
-                    elif seq in ("[D", "[C", "[H", "[F"):
-                        pass
+                        caret = len(buf)
+                    elif seq in ("[D", "D"):
+                        caret = max(0, caret - 1)
+                    elif seq in ("[C", "C"):
+                        caret = min(len(buf), caret + 1)
+                    elif seq in ("[H", "H", "[1~", "[7~"):
+                        caret = 0
+                    elif seq in ("[F", "F", "[4~", "[8~"):
+                        caret = len(buf)
+                    elif seq == "[3~":
+                        if caret < len(buf):
+                            del buf[caret]
                     else:
                         continue
                 elif ch.isprintable():
-                    buf.append(ch)
+                    buf.insert(caret, ch)
+                    caret += 1
                 dirty = True
         finally:
             if posix:
